@@ -15,8 +15,10 @@
  * @module @z1/tool-creator/service
  */
 
+import { join, resolve } from 'node:path'
+
 import type { Json, ToolSchema } from '@z1/node'
-import type { ToolService } from '@z1/runtime'
+import type { ToolMutation, ToolService } from '@z1/runtime'
 
 import { ToolCreatorError, ToolCreatorUnavailableError, toolCreatorErrorTap } from './errors.ts'
 import type { ToolCreatorErrorTap } from './errors.ts'
@@ -26,6 +28,13 @@ import type { ToolCreationRequest, ToolCreatorPort, ToolGenerate, ToolProposalSu
 
 /** The one tool this decorator adds. */
 export const TOOL_CREATE_NAME = 'tool.create'
+
+/**
+ * Where z2q writes a proposal, relative to the workspace: the `.z2q` root the
+ * installed tools are read from, so a proposal and the tool installed from it
+ * live in one tree.
+ */
+const TOOL_PROPOSALS_DIR = join('.z2q', 'proposals')
 
 /** The switch the bootstrap reads; `1` (or `true`) turns the decorator on. */
 export const TOOL_CREATOR_ENV = 'Z1_TOOL_CREATOR'
@@ -117,7 +126,8 @@ export function toolCreatorEnabled(env: Record<string, string | undefined> = pro
 /**
  * Wrap a tool service with `tool.create`.
  *
- * `list()` appends the schema to the inner inventory in the inner order, and
+ * `list()` appends the schema to the inner inventory in the inner order, drops
+ * an inner row already named `tool.create` so the name appears once, and
  * `call()` routes every other name to `inner` untouched — same arguments, same
  * result, same throw. Without a port the tool loads the sdk lazily on the first
  * call and answers with a `tool_creator_unavailable` error naming
@@ -126,6 +136,9 @@ export function toolCreatorEnabled(env: Record<string, string | undefined> = pro
 export function createToolCreatorService(options: ToolCreatorServiceOptions): ToolService {
   const { inner, workspace, generate, log } = options
   const injected = options.port
+  // Absolute, so a checkpoint store whose workspace is not this one refuses the
+  // path instead of capturing the same relative name in a different tree.
+  const proposalsDir = resolve(workspace, TOOL_PROPOSALS_DIR)
   let loading: Promise<ToolCreatorPort> | undefined
   let warnedCollision = false
 
@@ -159,7 +172,26 @@ export function createToolCreatorService(options: ToolCreatorServiceOptions): To
           `tool create: the wrapped service already advertises "${TOOL_CREATE_NAME}"; the creator's tool answers that name`,
         )
       }
-      return [...current, toolCreateSchema]
+      // The creator's row sits last and wins: an inner row for the same name is
+      // dropped, because the inventory never carries two rows with one name —
+      // a provider refuses a duplicate function name and the whole request with
+      // it, which would turn a shadowing into a failed run.
+      return [
+        ...current.filter((schema) => schema.name !== TOOL_CREATE_NAME),
+        toolCreateSchema,
+      ]
+    },
+
+    // A proposal is one new directory per call —
+    // `<workspace>/.z2q/proposals/<name>-<attempts>-<clock>` — so the name and
+    // the attempt count are decided inside z2q and the root is the only path the
+    // arguments can name. `mkdir` is what the call does to it: a checkpoint that
+    // reports the root created, and one that records nothing when it was already
+    // there, because this layer cannot promise to restore files it did not name.
+    // Every other name is `inner`'s to declare.
+    async mutations(name: string, args: Json): Promise<readonly ToolMutation[]> {
+      if (name !== TOOL_CREATE_NAME) return (await inner.mutations?.(name, args)) ?? []
+      return [{ path: proposalsDir, op: 'mkdir' }]
     },
 
     async call(name: string, args: Json): Promise<Json> {

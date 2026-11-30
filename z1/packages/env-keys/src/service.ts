@@ -24,7 +24,7 @@
 import { relative, resolve, sep } from 'node:path'
 
 import type { Json, ToolSchema } from '@z1/node'
-import type { ToolService } from '@z1/runtime'
+import type { ToolMutation, ToolService } from '@z1/runtime'
 
 import {
   gitReport,
@@ -244,6 +244,19 @@ export function createEnvKeysService(options: EnvKeysServiceOptions): ToolServic
         )
       }
       return [...current, envKeysSchema]
+    },
+
+    // Two of the five actions change the file this service already resolved:
+    // `set` always writes it, `unset` rewrites it when the name was there. The
+    // other three only read, and answering `[]` for them is what lets this layer
+    // answer at all — a layer without `mutations` is passed over by the
+    // checkpoint decorator, so a `set` nobody declared is a `.env` nobody can
+    // put back. Every name that is not `env.keys` is `inner`'s to declare.
+    async mutations(name: string, args: Json): Promise<readonly ToolMutation[]> {
+      if (name !== ENV_KEYS_TOOL_NAME) return (await inner.mutations?.(name, args)) ?? []
+      const action = isRecord(args) ? args['action'] : undefined
+      if (action !== 'set' && action !== 'unset') return []
+      return [{ path: shown, op: 'write' }]
     },
 
     async call(name: string, args: Json): Promise<Json> {

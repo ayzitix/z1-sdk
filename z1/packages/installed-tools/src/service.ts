@@ -26,7 +26,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import type { Json, ToolSchema } from '@z1/node'
-import type { ToolService } from '@z1/runtime'
+import type { ToolMutation, ToolService } from '@z1/runtime'
 
 import { InstalledToolError, installedToolErrorTap } from './errors.ts'
 import { loadZ2q } from './port.ts'
@@ -89,10 +89,13 @@ export function installedToolsEnabled(env: Record<string, string | undefined>): 
  *
  * `list()` appends one schema per installed tool after the inner inventory, and
  * `call()` routes every name that no `approval.json` claims to `inner`
- * untouched — same arguments, same result, same throw. Without a checkout the
- * inventory is the inner one and a call to an installed name fails with a
- * `tool_unavailable` error naming the path, because a missing z2q is a fact
- * about the machine, not a reason to hide the run's own tools.
+ * untouched — same arguments, same result, same throw. A name `inner` already
+ * advertises is `inner`'s for both: the listing keeps the inner schema and the
+ * call reaches the inner tool, so an installed tool can never answer a name the
+ * model was shown as something else. Without a checkout the inventory is the
+ * inner one and a call to an installed name fails with a `tool_unavailable`
+ * error naming the path, because a missing z2q is a fact about the machine, not
+ * a reason to hide the run's own tools.
  */
 export function createInstalledToolService(options: InstalledToolServiceOptions): ToolService {
   const { inner, log } = options
@@ -151,6 +154,27 @@ export function createInstalledToolService(options: InstalledToolServiceOptions)
       if (record?.name === name && record.version === version) approved.push(version)
     }
     return approved
+  }
+
+  /**
+   * Is `name` an installed tool the inventory advertises, or an inner one?
+   *
+   * The question `list()` answers when it drops a colliding row, asked again at
+   * call time: a name the listing left to `inner` must reach `inner` here too,
+   * because the model calls the tool it was shown. Asking `inner` instead of
+   * remembering what the last listing said is what keeps the two in step when a
+   * tool is installed between a prompt and a call. A throw from `inner.list()`
+   * travels: an inventory this layer cannot read is no evidence that the name is
+   * free, and guessing would hand a builtin's calls to a bundle.
+   */
+  async function installedOwns(name: string): Promise<boolean> {
+    if ((await approvedVersions(name)).length === 0) return false
+    const current = await inner.list()
+    if (!current.some((schema) => schema.name === name)) return true
+    // The same key `list()` uses: one line per shadowed name per service,
+    // whichever of the two asked first.
+    warnOnce(`collision:${name}`, collisionMessage(name))
+    return false
   }
 
   /** Every installed name, sorted, read from the workspace on each call. */
@@ -239,10 +263,7 @@ export function createInstalledToolService(options: InstalledToolServiceOptions)
         }
         if (owned.has(manifest.name)) {
           // Never silently: the inner tool keeps the name, and this says so once.
-          warnOnce(
-            `collision:${manifest.name}`,
-            `installed tools: the run already advertises "${manifest.name}"; its own tool keeps the name and the installed one is ignored`,
-          )
+          warnOnce(`collision:${manifest.name}`, collisionMessage(manifest.name))
           continue
         }
         merged.push({
@@ -254,11 +275,34 @@ export function createInstalledToolService(options: InstalledToolServiceOptions)
       return merged
     },
 
+    // An installed tool runs in z2q's sandbox with the grants its `approval.json`
+    // recorded, so which paths it writes is the bundle's business and not
+    // something a caller can be told in advance: `opaque`, which a rewind reports
+    // as not restorable instead of as a call that changed nothing. The routing
+    // question is `call()`'s own, asked the same way, because a name this layer
+    // owns never reaches `inner` and `inner`'s answer for it would describe a
+    // call that does not happen.
+    async mutations(name: string, args: Json): Promise<readonly ToolMutation[]> {
+      if (await installedOwns(name)) return [{ path: '', op: 'opaque' }]
+      return (await inner.mutations?.(name, args)) ?? []
+    },
+
     async call(name: string, args: Json): Promise<Json> {
-      if ((await approvedVersions(name)).length === 0) return await inner.call(name, args)
-      return await runInstalled(name, args)
+      if (await installedOwns(name)) return await runInstalled(name, args)
+      return await inner.call(name, args)
     },
   }
+}
+
+/**
+ * The one line a shadowed installed tool prints, from `list()` or from `call()`.
+ *
+ * `call()` can reach the collision first — a run calls before it lists — and the
+ * wording has to be the same either way, because it is the sentence a person
+ * reads to learn why the installed tool does nothing.
+ */
+function collisionMessage(name: string): string {
+  return `installed tools: the run already advertises "${name}"; its own tool keeps the name and the installed one is ignored`
 }
 
 /** The plain-JSON part of an approval record this package routes on. */

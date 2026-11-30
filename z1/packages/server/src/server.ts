@@ -509,6 +509,10 @@ export async function startServer(options: ServerOptions): Promise<Z1Server> {
         // traffic or its approval to this run: both would resolve to the
         // ambient service and the latest live run.
         runId: state.runId,
+        // The same cancel `runGraph` gets below, because the run's hook children
+        // are cancelled by it: a Ctrl-C that reached only the graph would leave
+        // a slow `PreToolUse` hook running to its own deadline.
+        signal: state.controller.signal,
         approval: createApprovalService(state.runId, connection),
         moduleApproval: createApprovalService(state.runId, connection),
         artifacts,

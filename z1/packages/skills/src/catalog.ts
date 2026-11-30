@@ -29,7 +29,15 @@ export const MAX_SKILLS_PER_ROOT = 500
 export const MAX_SKILL_DEPTH = 2
 
 export const MAX_SKILL_NAME_LENGTH = 64
+
+/**
+ * A longer description is cut to this length, never refused: the prompt clips
+ * every description to 160 characters before the model reads it
+ * (`clipSkillDescription` in `@z1/prompt`), so a long one costs nothing there —
+ * while skipping the skill would cost the skill itself.
+ */
 export const MAX_SKILL_DESCRIPTION_LENGTH = 1024
+
 export const MAX_SKILL_LICENSE_LENGTH = 200
 export const MAX_SKILL_ALLOWED_TOOLS = 64
 
@@ -286,6 +294,18 @@ export function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
+/**
+ * The description a record keeps: at most `MAX_SKILL_DESCRIPTION_LENGTH`
+ * characters. The cut never lands inside a surrogate pair, because half a
+ * character is not a shorter description but a malformed one.
+ */
+function clipDescription(description: string): string {
+  if (description.length <= MAX_SKILL_DESCRIPTION_LENGTH) return description
+  const cut = description.slice(0, MAX_SKILL_DESCRIPTION_LENGTH)
+  const last = cut.charCodeAt(cut.length - 1)
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut
+}
+
 function stringField(value: string | string[] | undefined): string | undefined {
   if (typeof value === 'string') return value
   return undefined
@@ -376,14 +396,7 @@ function readSkill(file: FoundFile, display: (path: string) => string): ReadResu
       'add description: <what it is for and when to use it>',
     )
   }
-  const description = collapseWhitespace(rawDescription)
-  if (description.length > MAX_SKILL_DESCRIPTION_LENGTH) {
-    return fail(
-      'description_too_long',
-      `description is ${String(description.length)} characters, the limit is ${String(MAX_SKILL_DESCRIPTION_LENGTH)}`,
-      `shorten it to ${String(MAX_SKILL_DESCRIPTION_LENGTH)} characters`,
-    )
-  }
+  const description = clipDescription(collapseWhitespace(rawDescription))
   if (description.includes('<') || description.includes('>')) {
     return fail(
       'description_angle_bracket',

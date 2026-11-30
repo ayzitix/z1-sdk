@@ -231,6 +231,21 @@ describe('createToolCreatorService', () => {
     expect(lines).toHaveLength(1)
     expect(lines[0]).toContain(TOOL_CREATE_NAME)
   })
+
+  test('an inner row for tool.create is dropped, so the name is advertised once', async () => {
+    // An installed tool may legally be named `tool.create` and sits inside this
+    // layer; two rows with one name is a request a provider refuses outright.
+    const service = createToolCreatorService({
+      inner: fakeInner(['read', TOOL_CREATE_NAME]),
+      workspace: WORKSPACE,
+    })
+
+    const schemas = await service.list()
+
+    expect(schemas.map((schema) => schema.name)).toEqual(['read', TOOL_CREATE_NAME])
+    // The creator's own declaration, not the inner one that claimed the name.
+    expect(schemas.at(-1)).toBe(toolCreateSchema)
+  })
 })
 
 describe('toolCreateSchema', () => {

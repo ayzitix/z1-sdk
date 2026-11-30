@@ -119,6 +119,49 @@ describe('skill.load', () => {
     expect(result).not.toContain('Files in this skill')
   })
 
+  test('a skill with 96 resource files lists 20 paths and names the other 76', async () => {
+    const extra: Record<string, string> = {}
+    for (let index = 0; index < 96; index += 1) {
+      extra[`references/page-${String(index).padStart(2, '0')}.md`] = '# Page\n'
+    }
+    const catalog = catalogWith(
+      'claude-api',
+      'name: claude-api\ndescription: Reference for the Claude API.',
+      '# Body\n',
+      extra,
+    )
+    expect(catalog.skills[0]?.files).toBe(96)
+
+    const result = stringResult(await toolFor(catalog).call({ name: 'claude-api' }))
+    const line = result.split('\n').find((text) => text.startsWith('Files in this skill'))
+    expect(line).toBeDefined()
+    expect(line?.endsWith('(+76 more — skill.load with "file" reads one by its path)')).toBe(true)
+    const listed = (line ?? '').slice((line ?? '').indexOf('): ') + 3).split(' (+')[0]?.split(', ')
+    expect(listed).toHaveLength(20)
+    expect(listed?.[0]).toBe('references/page-00.md')
+    expect(listed?.[19]).toBe('references/page-19.md')
+    expect(line).not.toContain('page-20.md')
+  })
+
+  test('a skill with exactly 20 resource files gains no remainder', async () => {
+    const extra: Record<string, string> = {}
+    for (let index = 0; index < 20; index += 1) {
+      extra[`references/page-${String(index).padStart(2, '0')}.md`] = '# Page\n'
+    }
+    const catalog = catalogWith(
+      'exactly-twenty',
+      'name: exactly-twenty\ndescription: Twenty files.',
+      '# Body\n',
+      extra,
+    )
+
+    const result = stringResult(await toolFor(catalog).call({ name: 'exactly-twenty' }))
+    const line = result.split('\n').find((text) => text.startsWith('Files in this skill'))
+    expect(line?.endsWith('references/page-19.md')).toBe(true)
+    expect(line?.split(', ')).toHaveLength(20)
+    expect(line).not.toContain('more')
+  })
+
   test('missing names, unreadable names and directory paths throw the documented sentences', async () => {
     const catalog = catalogWith('internal-comms', 'name: internal-comms\ndescription: C.', '# B\n', {
       'examples/faq.md': '# FAQ\n',

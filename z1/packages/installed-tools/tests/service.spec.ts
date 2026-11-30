@@ -58,6 +58,32 @@ describe('routing', () => {
     expect(inner.calls).toEqual([{ name: 'read', args }])
   })
 
+  test('an approved name the run already advertises is the inner tool’s to answer', async () => {
+    // The shape the listing refuses: an installed tool whose name a builtin
+    // already has. Without a checkout it can only be pinned this way — the call
+    // that must not reach z2q fails loudly when it does.
+    const directory = await workspace()
+    await installFixture({ toolsDir: join(directory, '.z2q', 'tools'), name: 'read' })
+    const inner = fakeInner(['read'], { result: () => ({ by: 'inner' }) })
+    const log = recorder()
+    const service = createInstalledToolService({
+      inner,
+      workspace: directory,
+      sdkPath: missingSdk,
+      log: log.log,
+    })
+    const args: Json = { path: 'a.txt' }
+
+    expect(await service.call('read', args)).toEqual({ by: 'inner' })
+    expect(inner.calls).toEqual([{ name: 'read', args }])
+    // The shadow is not silent, and it is said once: the same line `list()`
+    // prints, with the same key.
+    const warnings = log.lines.filter((line) => line.level === 'warn')
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]?.message).toContain('"read"')
+    expect(warnings[0]?.message).toContain('keeps the name')
+  })
+
   test('a name that is not a directory name is never turned into a path', async () => {
     const inner = fakeInner(['read'])
     const directory = await workspace()

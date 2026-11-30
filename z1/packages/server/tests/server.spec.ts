@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -1242,3 +1243,149 @@ test('a failed listen closes the journal instead of leaking the runtime', async 
   }
 })
 
+/**
+ * input -> `z1.tool.call` -> output: a graph whose one side effect is a tool
+ * call, so a `PreToolUse` hook stands between the run and the tool.
+ */
+function toolCallGraph(name: string): unknown {
+  return {
+    schemaVersion: 1,
+    id: 'tool-call',
+    nodes: [
+      node('input', 'z1.core.input', {}),
+      node('args', 'z1.core.const', { value: { path: 'src/a.ts', content: 'changed' } }),
+      node('call', 'z1.tool.call', { name }),
+      node('output', 'z1.core.output', {}),
+    ],
+    edges: [
+      {
+        id: 'd-args',
+        kind: 'data',
+        from: { node: 'args', port: 'value' },
+        to: { node: 'call', port: 'args' },
+      },
+      {
+        id: 'f-in-call',
+        kind: 'flow',
+        from: { node: 'input', port: 'out' },
+        to: { node: 'call', port: 'in' },
+      },
+      {
+        id: 'f-call-out',
+        kind: 'flow',
+        from: { node: 'call', port: 'out' },
+        to: { node: 'output', port: 'in' },
+      },
+      {
+        id: 'd-call-result',
+        kind: 'data',
+        from: { node: 'call', port: 'result' },
+        to: { node: 'output', port: 'value' },
+      },
+    ],
+  }
+}
+
+/** The pid a child wrote as its first act, or a failure that says it never did. */
+async function readWhenWritten(path: string, timeoutMs = 15_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const text = readFileSync(path, 'utf8').trim()
+      if (text !== '') return Number(text)
+    } catch {
+      // Not yet: the child has not reached its first statement.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  throw new Error(`${path} was never written`)
+}
+
+/** True when the pid still answers a signal 0; EPERM counts as alive. */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === 'EPERM'
+  }
+}
+
+/**
+ * Wait for a killed child to be gone.
+ *
+ * A killed process is not a dead process: on Windows `TerminateProcess` returns
+ * before the pid stops answering, so "the child is dead" has to be polled.
+ */
+async function waitForDead(pid: number, timeoutMs = 10_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!processAlive(pid)) return true
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  return !processAlive(pid)
+}
+
+test('run.cancel reaches the hook child a slow PreToolUse started', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'z1-server-cancel-'))
+  directories.push(directory)
+  const pidFile = join(directory, 'hook.pid')
+  const script = join(directory, 'hang.mjs')
+  await writeFile(
+    script,
+    [
+      "import { writeFileSync } from 'node:fs'",
+      `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8')`,
+      'setInterval(() => {}, 1_000)',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  const hooksFile = join(directory, 'hooks.json')
+  await writeFile(
+    hooksFile,
+    JSON.stringify({
+      schemaVersion: 1,
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'write',
+            hooks: [{ type: 'argv', command: process.execPath, args: [script], timeoutMs: 60_000 }],
+          },
+        ],
+      },
+    }),
+    'utf8',
+  )
+
+  const { server } = await makeServer({
+    env: {
+      ...process.env,
+      Z1_HOOKS_FILE: hooksFile,
+      // Nothing else may start a child or write into the workspace: the server
+      // runs in this repository (`cwd: process.cwd()`), so the checker, the
+      // checkpoint store and the two tool decorators are turned off by name
+      // rather than left to whatever this machine is configured for.
+      Z1_LSP: '0',
+      Z1_CHECKPOINTS: '0',
+      Z1_INSTALLED_TOOLS: '0',
+      Z1_TOOL_CREATOR: '0',
+      Z1_MCP_FILE: join(directory, 'mcp.json'),
+    },
+  })
+  const peer = await connect(server)
+
+  const started = peer.request('run.start', {
+    graph: toolCallGraph('write'),
+    runId: 'run_cancel_hook',
+  })
+  const pid = await readWhenWritten(pidFile)
+  await peer.request('run.cancel', { runId: 'run_cancel_hook' })
+  const reply = await started
+
+  // The hook has a 60 s deadline of its own; the run's cancel is the only thing
+  // that ends it early, and this server is the only holder of that signal: a
+  // `beginRun` without it leaves the child running after the run has answered.
+  expect(reply.status).toBe('cancelled')
+  expect(await waitForDead(pid)).toBe(true)
+}, 30_000)

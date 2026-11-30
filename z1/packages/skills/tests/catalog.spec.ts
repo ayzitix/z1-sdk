@@ -3,6 +3,7 @@ import { join, sep } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
 
 import {
+  MAX_SKILL_DESCRIPTION_LENGTH,
   MAX_SKILL_FILE_BYTES,
   MAX_SKILLS_PER_ROOT,
   discoverSkills,
@@ -159,6 +160,38 @@ describe('discovery', () => {
       'root .z1/skills: 500 SKILL.md files is the cap · the rest are not discovered',
     )
   })
+
+  test('a 1068-character description is clipped to 1024 instead of deleting the skill', () => {
+    const { repo, workspace, env } = layout()
+    const root = join(workspace, '.z1', 'skills')
+    // The reference `claude-api` description: 1068 characters, and the one
+    // over-long description that used to make a wanted skill disappear.
+    putSkill(join(root, 'claude-api'), `name: claude-api\ndescription: ${'d'.repeat(1068)}`)
+    putSkill(
+      join(root, 'exactly-1024'),
+      `name: exactly-1024\ndescription: ${'e'.repeat(MAX_SKILL_DESCRIPTION_LENGTH)}`,
+    )
+
+    const catalog = discoverSkills({ cwd: workspace, repoRoot: repo, env })
+    expect(catalog.warnings).toEqual([])
+    const clipped = catalog.skills.find((skill) => skill.name === 'claude-api')
+    expect(clipped?.description).toBe('d'.repeat(MAX_SKILL_DESCRIPTION_LENGTH))
+    const exact = catalog.skills.find((skill) => skill.name === 'exactly-1024')
+    expect(exact?.description).toBe('e'.repeat(MAX_SKILL_DESCRIPTION_LENGTH))
+  })
+
+  test('the clip never lands inside a surrogate pair', () => {
+    const { repo, workspace, env } = layout()
+    const root = join(workspace, '.z1', 'skills')
+    // The emoji occupies code units 1024-1025, so the cut lands inside it and a
+    // plain slice would keep its high half: a malformed description.
+    const description = `${'d'.repeat(MAX_SKILL_DESCRIPTION_LENGTH - 1)}😀 and the words after it`
+    putSkill(join(root, 'emoji'), `name: emoji\ndescription: ${description}`)
+
+    const catalog = discoverSkills({ cwd: workspace, repoRoot: repo, env })
+    expect(catalog.warnings).toEqual([])
+    expect(catalog.skills[0]?.description).toBe('d'.repeat(MAX_SKILL_DESCRIPTION_LENGTH - 1))
+  })
 })
 
 describe('frontmatter', () => {
@@ -244,14 +277,6 @@ describe('skip codes', () => {
       line: /frontmatter has no "description" · add description: <what it is for and when to use it>$/,
     },
     {
-      code: 'description_too_long',
-      name: 'long-description',
-      setup: (root) => {
-        putSkill(join(root, 'long-description'), `name: long-description\ndescription: ${'d'.repeat(1402)}`)
-      },
-      line: /description is 1402 characters, the limit is 1024 · shorten it to 1024 characters$/,
-    },
-    {
       code: 'description_angle_bracket',
       name: 'angle-bracket',
       setup: (root) => {
@@ -304,7 +329,7 @@ describe('skip codes', () => {
     const catalog = discoverSkills({ cwd: workspace, repoRoot: repo, env })
     expect(catalog.skills).toEqual([])
     const codes = catalog.warnings.map((warning) => warning.code)
-    for (const code of ['no_frontmatter', 'missing_name', 'invalid_name', 'missing_description', 'description_too_long', 'description_angle_bracket', 'bad_frontmatter_line', 'too_large'] as const) {
+    for (const code of ['no_frontmatter', 'missing_name', 'invalid_name', 'missing_description', 'description_angle_bracket', 'bad_frontmatter_line', 'too_large'] as const) {
       expect(codes).toContain(code)
     }
     for (const entry of cases) {
@@ -392,7 +417,7 @@ describe('the real Anthropic fixture pack', () => {
     expect(listSkillFiles(join(root, 'frontend-design'))).toEqual(['LICENSE.txt'])
   })
 
-  test('the whole pack is discovered, and the one description over 1024 characters is skipped', { timeout: 30_000 }, () => {
+  test('the whole pack is discovered, and its 1068-character description is clipped to 1024', { timeout: 30_000 }, () => {
     if (!hasFixtures()) {
       console.warn(SKIP_MESSAGE)
       return
@@ -437,15 +462,16 @@ describe('the real Anthropic fixture pack', () => {
     }
 
     const catalog = discoverSkills({ cwd: workspace, repoRoot: repo, env })
-    expect(catalog.skills).toHaveLength(18)
+    expect(catalog.skills).toHaveLength(19)
     expect(catalog.skills.map((skill) => skill.name)).toEqual(
       [...catalog.skills.map((skill) => skill.name)].sort(),
     )
-    const skipped = catalog.warnings
-    expect(skipped).toHaveLength(1)
-    expect(skipped[0]?.code).toBe('description_too_long')
-    expect(skipped[0]?.message).toContain('description is 1068 characters, the limit is 1024')
-    expect(catalog.skills.some((skill) => skill.name === 'claude-api')).toBe(false)
+    expect(catalog.warnings).toEqual([])
+    // `claude-api` is the skill whose description is over the cap: it is
+    // installed, and its description is the first 1024 characters of the file's.
+    const claude = catalog.skills.find((skill) => skill.name === 'claude-api')
+    expect(claude?.description).toHaveLength(MAX_SKILL_DESCRIPTION_LENGTH)
+    expect(claude?.description.startsWith('Reference for the Claude API / Anthropic SDK')).toBe(true)
     // internal-comms points at examples/*.md: resources are counted, not discovered.
     const internal = catalog.skills.find((skill) => skill.name === 'internal-comms')
     expect(internal?.files).toBeGreaterThan(0)
