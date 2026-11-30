@@ -3,8 +3,10 @@ import type { ChatMessage, Json, ModelHandle, ToolSchema } from '@z1/node'
 import {
   DEFAULT_SECTIONS,
   ROLE_SECTIONS,
+  skillsSection,
   type PromptSection,
   type RoleId,
+  type SkillLine,
 } from '@z1/prompt'
 import type { GraphTemplate, TemplateContext, TemplateRegistry } from '@z1/template'
 
@@ -19,6 +21,12 @@ export interface AgentGraphOptions {
   role?: RoleId
   /** Extra instructions, rendered as the last (custom) section. */
   system?: string
+  /**
+   * Installed skills this turn, as `{ name, description }`. Absent or empty
+   * leaves the prompt without a `core.skills` section, so a run with no skills
+   * is byte-identical to a run built before the section existed.
+   */
+  skills?: readonly SkillLine[]
   /**
    * Iteration cap of the `z1.flow.loop` body. Defaults to the schema ceiling
    * (10 000), which behaves as "no limit" for one turn; automated callers such
@@ -362,6 +370,11 @@ function promptChain(options: AgentGraphOptions): PromptChain {
       literal: true,
     })
   }
+  // The skills list is data discovered at runtime, not a template: it enters
+  // the graph with `literal: true` for the same reason the custom prompt does,
+  // so a `{{…}}` inside a skill description can never be substituted.
+  const skills = skillsSection(options.skills ?? [])
+  if (skills !== undefined) sections.push({ ...skills, literal: true })
 
   const nodes: GraphNode[] = [
     node('promptTools', 'z1.core.const', 0, 240, {

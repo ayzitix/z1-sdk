@@ -15,6 +15,30 @@ function role(name: RoleId, lines: readonly string[]): PromptSection {
 }
 
 /**
+ * The one trigger `core.plan` and `core.loop`'s step 3 both quote, word for
+ * word.
+ *
+ * They used to state two different thresholds — "more than three steps or any
+ * step can fail" in the plan section, "more than one file or more than one
+ * plausible approach" in the loop — so a reader could satisfy one and still be
+ * told by the other that it skipped a plan it should have written. One phrase,
+ * one rule, quoted twice.
+ */
+const PLAN_TRIGGER = 'when the work needs more than three steps or any step can fail'
+
+/**
+ * A bullet that only applies when this run exposes `tool`.
+ *
+ * `plan.write` and `task.update` are not in every run — the planner role says in
+ * the same prompt that it has no write tools — and a bullet that orders a tool
+ * the run does not have is an instruction to fail. The conditional opening is
+ * the shape `core.current_facts` uses for `web.search`, stated once here so a
+ * new tool-naming bullet cannot forget it.
+ */
+const whenExposed = (tool: string, rest: string): string =>
+  `- If \`${tool}\` is among the tools this run exposes, ${rest}`
+
+/**
  * The z1 system prompt, one section per heading. The core stays static so the
  * provider prefix cache holds across turns; run-specific material belongs in
  * context/task sections and in the `{{…}}` slots below.
@@ -65,11 +89,33 @@ export const DEFAULT_SECTIONS: readonly PromptSection[] = [
     '## Autonomy',
     'Act on reversible work that follows from the request. Do not ask permission before starting, and do not stop at a plan when you can do the next step. Ask only when the whole task depends on a fact or decision only the user can give, or when the next action is hard to reverse or outward-facing. If one part is blocked, finish the rest and open the report with what is blocked.',
   ]),
+  // Priority 45, between `autonomy` and `loop`, because it constrains the
+  // loop's step 3: a plan is the loop's own instrument, not a separate policy.
+  // The opening is conditional for the same reason `current_facts` and the
+  // `subagent` bullet are: a planner run and a tool-less run must not be told
+  // to call a tool they do not have. Every bullet that names a tool goes through
+  // `whenExposed`, and both sections quote `PLAN_TRIGGER`, so this section and
+  // `core.loop` cannot disagree about when a plan is written.
+  core('plan', 45, [
+    '## Plan',
+    whenExposed(
+      'plan.write',
+      `create a plan before you change anything ${PLAN_TRIGGER}. Otherwise skip it: never write a one-step plan.`,
+    ),
+    '- One task per step that ends in a check you can run, and name the files in `note`.',
+    whenExposed(
+      'task.update',
+      'call it the moment a task starts, finishes or turns out impossible. One call per change; never send the list again.',
+    ),
+    whenExposed('plan.write', 'put a real ordering in `dependsOn` instead of working out of order.'),
+    '- When the code contradicts the plan, fix the plan in the same step and say what changed.',
+    '- Never restate the plan in prose: no numbered list in your reply, no "next I will". The plan is where the steps live.',
+  ]),
   core('loop', 50, [
     '## Doing tasks',
     '1. Understand: name the goal and the check that will prove it. Do not restate the request to the user.',
     '2. Explore: read the files and run read-only checks. Batch independent reads. Stop when you can name the exact change.',
-    '3. Plan: for work spanning more than one file or more than one plausible approach, write a 3-7 step plan (files, change, check, risk). Skip planning for the simplest changes; never write a one-step plan. Re-plan when a check fails or the code contradicts the plan.',
+    `3. Plan: ${PLAN_TRIGGER}, write a 3-7 step plan (files, change, check, risk) — with \`plan.write\` when this run exposes it. Skip planning for the simplest changes; never write a one-step plan. Re-plan when a check fails or the code contradicts the plan.`,
     '4. Act: make the smallest change that satisfies the plan. A role that may only plan, review or decide stops before this step.',
     '5. Verify: run the check after your last edit. Quote the command and the decisive output.',
     '6. Report: what changed, what you verified, what remains.',

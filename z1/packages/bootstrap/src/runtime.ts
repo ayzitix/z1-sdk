@@ -23,6 +23,8 @@ import { BranchMemory } from '@z1/memory'
 import { ModuleStore, compareVersions, serviceMode } from '@z1/module'
 import type { InstalledModule, ModuleServiceKind } from '@z1/module'
 import { createInstalledToolService, installedToolsEnabled } from '@z1/installed-tools'
+import { createMcpServers, loadMcpConfig } from '@z1/mcp'
+import type { McpServers } from '@z1/mcp'
 import type { ApprovalDecision, ApprovalRequest, ModelHandle, NodeRegistry } from '@z1/node'
 import {
   ModuleRuntime,
@@ -36,6 +38,13 @@ import {
 import type { ModuleServiceLog, WorkerCapabilityDenial } from '@z1/node-host'
 import { createBuiltinRegistry } from '@z1/nodes'
 import { ProviderRegistry } from '@z1/provider'
+import {
+  createSkillSurface,
+  discoverSkills,
+  emptySkillSurface,
+  withSkillTool,
+  type SkillSurface,
+} from '@z1/skills'
 import type { TemplateRegistry } from '@z1/template'
 import {
   createMockRuntimeServices,
@@ -102,6 +111,15 @@ export interface RunOverrides {
    */
   model?: ModelHandle
   tools?: ToolService
+  /**
+   * Skills this run exposes and lists. Defaults to discovery in this workspace
+   * (`~/.z1/skills`, `<repo>/.z1/skills`, `<workspace>/.z1/skills`) with the
+   * `~/.config/z1/skills.json` overlay applied. A caller that already built a
+   * surface passes it here — the runtime then uses the *same* object for
+   * `skill.load` and for `handle.skills`, which is what a graph must render.
+   * `emptySkillSurface()` runs without skills and without the tool.
+   */
+  skills?: SkillSurface
   fs?: FsService
   artifacts?: ArtifactService
   /**
@@ -118,6 +136,12 @@ export interface RunOverrides {
 export interface RunHandle {
   registry: NodeRegistry
   services: RuntimeServices
+  /**
+   * The skills this run exposes: `skills` is exactly what the prompt section
+   * lists and `tool` is the `skill.load` the services answer (absent at zero
+   * skills). One object, so the section and the inventory cannot disagree.
+   */
+  readonly skills: SkillSurface
   /** Unregisters this run's approvals; never stops the shared module workers. */
   dispose(): Promise<void>
 }
@@ -142,6 +166,11 @@ export interface Runtime {
   readonly templates: TemplateRegistry
   /** Builtins + declaration stubs for active modules (no workers). */
   readonly registry: NodeRegistry
+  /**
+   * The one supervisor over every `mcp.json` server, for the life of the
+   * process. Nothing is spawned until a run first lists or calls a tool.
+   */
+  readonly mcp: McpServers
   beginRun(overrides: RunOverrides): Promise<RunHandle>
   close(): Promise<void>
 }
@@ -258,6 +287,17 @@ function chooseServices(
 export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
   mkdirSync(config.modulesPath, { recursive: true })
 
+  // The MCP config is read first, before anything is opened: a broken file
+  // refuses the runtime, and refusing after the journal was created would leave a
+  // SQLite file with no owner. Read once, here, so a model that writes an
+  // `mcp.json` during a session cannot get a command executed in that session.
+  const mcpConfig = loadMcpConfig({ workspace: config.cwd, env: config.env })
+  for (const warning of mcpConfig.warnings) {
+    // Verbatim: these lines are the MCP config's own, already prefixed `mcp: `,
+    // and a person greps for that prefix.
+    process.stderr.write(`${warning}\n`)
+  }
+
   const journal = new SqliteJournal(config.dbPath)
   let modules: ModuleStore
   try {
@@ -324,6 +364,11 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
     const suffix = data === undefined ? '' : ` ${JSON.stringify(data)}`
     process.stderr.write(`z1: [${level}] ${message}${suffix}\n`)
   }
+
+  // One supervisor per process, next to (and independent of) `ModuleRuntime`.
+  // Nothing is spawned here: a child starts at the first `list()` or `call()`
+  // that needs it.
+  const mcp = createMcpServers({ config: mcpConfig, env: config.env, log: serviceLog })
 
   // --- approval bridge ----------------------------------------------------
 
@@ -600,12 +645,18 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
     get registry(): NodeRegistry {
       return currentRegistry()
     },
+    mcp,
 
     async beginRun(overrides: RunOverrides): Promise<RunHandle> {
       if (closed) throw new Error('runtime is closed')
 
+      // Recorded before anything starts, so a `lifecycle: "run"` server knows
+      // which runs are live. It re-reads nothing: the config was read once.
+      mcp.reconcile(overrides.runId)
+
       let registry: NodeRegistry = cloneRegistry(builtins)
       let services: RuntimeServices | undefined
+      let skillSurface: SkillSurface = overrides.skills ?? emptySkillSurface()
       const approval = overrides.moduleApproval ?? overrides.approval
 
       // A run is visible to `close()` from the moment it starts, even though
@@ -625,6 +676,9 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
           if (services === undefined) throw new Error('run services are not ready')
           return services
         },
+        get skills(): SkillSurface {
+          return skillSurface
+        },
         dispose: (): Promise<void> => {
           disposed ??= (async () => {
             await startup
@@ -639,6 +693,9 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
               }
             }
             handles.delete(handle)
+            // The supervisor decides what that ends: a `lifecycle: "run"`
+            // server with no live run left is stopped, a session one is not.
+            mcp.reconcile(overrides.runId, 'end')
           })()
           return disposed
         },
@@ -700,6 +757,55 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
           overrides.model === undefined
             ? undefined
             : toolCreatorGenerate(runLlmService, overrides.model)
+        // Resolved once because two services need it: the run's `artifacts` and
+        // the MCP decorator, which puts a server's image or audio block here so
+        // it is addressable by hash instead of inlined into a transcript.
+        const runArtifacts: ArtifactService =
+          overrides.artifacts ??
+          (provided.artifacts?.instance as ArtifactService | undefined) ??
+          mock.artifacts
+        // MCP sits above `env.keys` and the installed/module tools, so no module
+        // can answer an `mcp.` name (§C.6). Approval is asked here, before any
+        // byte reaches a server, and never cached.
+        const withMcp = mcp.toolService({
+          inner: withEnvKeys,
+          approval: overrides.approval,
+          artifacts: runArtifacts,
+          ...(overrides.runId === undefined ? {} : { runId: overrides.runId }),
+          log: serviceLog,
+        })
+        // `skill.load` is a **system** tool, so it is composed the way `env.keys`
+        // is: outside every module, installed tool and MCP server, so none of
+        // them can answer its name, and inside `tool.create`, which lists it in
+        // its own inventory. It is composed only when a skill is discoverable:
+        // at zero skills the prompt has no `## Skills` section, and a run that
+        // advertises an unused tool would be the same mismatch in reverse.
+        //
+        // The surface is the single source of truth: `skillSurface.skills` is
+        // what `handle.skills` hands the graph, and `skillSurface.tool` is what
+        // the services answer, from one list of enabled names.
+        skillSurface =
+          overrides.skills ??
+          createSkillSurface(discoverSkills({ cwd: config.cwd, env: config.env }), {
+            // `allowed-tools` is checked against what this run actually
+            // exposes. Listing is what the turn's chat request already does
+            // before the model can call any tool, so this costs no extra spawn.
+            listToolNames: async () => (await withMcp.list()).map((schema) => schema.name),
+          })
+        const withSkills =
+          skillSurface.tool === undefined
+            ? withMcp
+            : await withSkillTool(withMcp, skillSurface.tool, {
+                // A module or a server that claims `skill.load` must not win:
+                // the prompt is about to name the tool, so the system tool
+                // answers it and the shadowed row is reported, not dropped in
+                // silence.
+                onDuplicate: (name) =>
+                  serviceLog(
+                    'warn',
+                    `skills: the run already had a tool "${name}"; the host skill tool answers that name`,
+                  ),
+              })
 
         services = {
           llm: runLlmService,
@@ -711,17 +817,14 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
           // inventory and `tool.create` is still the name the model asks for.
           tools: toolCreatorEnabled(config.env)
             ? createToolCreatorService({
-                inner: withEnvKeys,
+                inner: withSkills,
                 workspace: config.cwd,
                 log: serviceLog,
                 ...(toolGenerate === undefined ? {} : { generate: toolGenerate }),
               })
-            : withEnvKeys,
+            : withSkills,
           fs: overrides.fs ?? (provided.fs?.instance as FsService | undefined) ?? fs,
-          artifacts:
-            overrides.artifacts ??
-            (provided.artifacts?.instance as ArtifactService | undefined) ??
-            mock.artifacts,
+          artifacts: runArtifacts,
           approval: overrides.approval,
           ...(provided.memory === undefined
             ? memory === undefined
@@ -758,6 +861,9 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
         )
         hostRegistry.clear()
         providedHostServices = undefined
+        // Every MCP child: SIGTERM, grace, SIGKILL; every pending request
+        // rejected with `E_SHUTDOWN`; every timer cleared. Idempotent.
+        await mcp.dispose()
         journal.close()
       })()
       return await closing

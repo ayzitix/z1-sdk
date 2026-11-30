@@ -23,7 +23,11 @@ export {
   liveRunProcessPidsFor,
   runProcess,
   serviceCallProcessOwner,
+  signalProcessGroup,
+  trackHostChild,
+  untrackHostChild,
 } from './process-run.ts'
+export { baseProcessEnv, clampProcessOption, isInheritedProcessEnvKey } from './process-run.ts'
 export type { RunProcessOptions, RunProcessOwner } from './process-run.ts'
 export { workerEnvironment } from './worker-env.ts'
 export { DEFAULT_TASK_OUTPUT_CHARS, ProcessTaskError, ProcessTasks } from './process-tasks.ts'

@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "include": [
+    "src"
+  ],
+  "references": [
+    {
+      "path": "../node"
+    },
+    {
+      "path": "../prompt"
+    },
+    {
+      "path": "../runtime"
+    },
+    {
+      "path": "../session"
+    }
+  ],
+  "compilerOptions": {
+    "outDir": "lib",
+    "rootDir": "src"
+  }
+}

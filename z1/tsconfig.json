@@ -51,6 +51,12 @@
       "path": "./packages/node-host"
     },
     {
+      "path": "./packages/mcp"
+    },
+    {
+      "path": "./packages/skills"
+    },
+    {
       "path": "./packages/prompt"
     },
     {

@@ -19,6 +19,7 @@ const CORE_HEADINGS = [
   '## Working context',
   '## Current facts',
   '## Autonomy',
+  '## Plan',
   '## Doing tasks',
   '## Editing',
   '## Failure',
@@ -31,7 +32,7 @@ const snapshot = readFileSync(new URL('./__snapshots__/default.txt', import.meta
 
 describe('DEFAULT_SECTIONS', () => {
   test('is core identity plus the approved headings, all required', () => {
-    expect(DEFAULT_SECTIONS).toHaveLength(13)
+    expect(DEFAULT_SECTIONS).toHaveLength(14)
     expect(DEFAULT_SECTIONS.every((entry) => entry.slot === 'core' && entry.required)).toBe(true)
     expect(DEFAULT_SECTIONS.map((entry) => entry.id)).toEqual([
       'core.identity',
@@ -41,6 +42,7 @@ describe('DEFAULT_SECTIONS', () => {
       'core.graph',
       'core.current_facts',
       'core.autonomy',
+      'core.plan',
       'core.loop',
       'core.editing',
       'core.failure',
@@ -49,8 +51,20 @@ describe('DEFAULT_SECTIONS', () => {
       'core.output',
     ])
     expect(DEFAULT_SECTIONS.map((entry) => entry.priority)).toEqual([
-      0, 5, 10, 20, 30, 35, 40, 50, 60, 70, 80, 90, 100,
+      0, 5, 10, 20, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100,
     ])
+  })
+
+  test('puts the plan section at 45, between autonomy and loop', () => {
+    // 45 is the one number in this list that is not a multiple of ten: the plan
+    // constrains `core.loop`'s step 3, so it has to sit immediately before it.
+    const plan = DEFAULT_SECTIONS.find((entry) => entry.id === 'core.plan')
+    expect(plan?.priority).toBe(45)
+    expect(plan?.slot).toBe('core')
+    expect(plan?.required).toBe(true)
+    const ids = DEFAULT_SECTIONS.map((entry) => entry.id)
+    expect(ids[ids.indexOf('core.plan') - 1]).toBe('core.autonomy')
+    expect(ids[ids.indexOf('core.plan') + 1]).toBe('core.loop')
   })
 
   test('renders the core headings in order', () => {
@@ -168,7 +182,7 @@ describe('buildPrompt', () => {
     const two = buildPrompt({ role: 'reviewer' })
     expect(one.hash).toBe(two.hash)
     expect(one.text).toBe(two.text)
-    expect(PROMPT_VERSION).toBe('8')
+    expect(PROMPT_VERSION).toBe('11')
   })
 
   test('matches the committed default snapshot', () => {

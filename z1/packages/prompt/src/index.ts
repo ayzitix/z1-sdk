@@ -1,10 +1,26 @@
 import { DEFAULT_ROLE, DEFAULT_SECTIONS, ROLE_SECTIONS, type RoleId } from './defaults.ts'
+import { skillsSection, type SkillLine } from './skills.ts'
 import { stackSections } from './stack.ts'
 import type { PromptSection, PromptVars, StackOptions, StackResult } from './types.ts'
 
 /**
  * Bumped whenever the default text or the stack semantics change, so a stored
  * prompt hash can be tied to the version that produced it.
+ *
+ * 11: `core.plan` names a tool only in a bullet that is conditional on that tool
+ * being exposed (`whenExposed`), so a planner run is not ordered to call
+ * `task.update`; and `core.plan` and `core.loop`'s step 3 now quote one shared
+ * `PLAN_TRIGGER` phrase instead of two different thresholds.
+ *
+ * 10: `core.skills` is a conditional section at priority 33: when a turn has
+ * installed skills, the prompt lists their names and one clipped description
+ * each, and points at the `skill.load` tool for the body. A run with no skills
+ * renders the same prompt as 9, byte for byte.
+ *
+ * 9: `core.plan` is a section of its own at priority 45, and `core.loop`'s step
+ * 3 points at `plan.write` when the run exposes it. The plan stopped being a
+ * restatement in prose and became a document the agent owns, so the loop and
+ * the plan now say the same thing in the same place.
  *
  * 8: `core.current_facts` and `core.loop` no longer command a tool the run may
  * not expose (`web.fetch`, `web.status`), the planner names a registered node
@@ -20,13 +36,19 @@ import type { PromptSection, PromptVars, StackOptions, StackResult } from './typ
  * step. A run suspended under 5 resumes into a different system prompt, which
  * is what the version exists to make visible.
  */
-export const PROMPT_VERSION = '8'
+export const PROMPT_VERSION = '11'
 
 export interface BuildPromptOptions {
   /** Role delta appended after the core. Defaults to `coder`. */
   role?: RoleId
   /** Extra sections, appended after the role delta. */
   sections?: readonly PromptSection[]
+  /**
+   * Installed skills this turn. Empty or absent renders no `core.skills`
+   * section at all, so a run without skills produces exactly the prompt it
+   * produced before this section existed.
+   */
+  skills?: readonly SkillLine[]
   vars?: PromptVars
   budgetTokens?: number
 }
@@ -37,13 +59,30 @@ export interface BuildPromptOptions {
  */
 export function buildPrompt(options: BuildPromptOptions = {}): StackResult {
   const role = options.role ?? DEFAULT_ROLE
-  const sections = [...DEFAULT_SECTIONS, ROLE_SECTIONS[role], ...(options.sections ?? [])]
+  const skills = skillsSection(options.skills ?? [])
+  const sections = [
+    ...DEFAULT_SECTIONS,
+    ...(skills === undefined ? [] : [skills]),
+    ROLE_SECTIONS[role],
+    ...(options.sections ?? []),
+  ]
   const budgetTokens = options.budgetTokens
   const stackOptions: StackOptions = budgetTokens === undefined ? {} : { budgetTokens }
   return stackSections(sections, options.vars ?? {}, stackOptions)
 }
 
 export { DEFAULT_BUDGET_TOKENS, sectionHash, stackSections, estimateTokens } from './stack.ts'
+export {
+  SKILLS_SECTION_CHAR_BUDGET,
+  SKILLS_SECTION_ID,
+  SKILL_DESCRIPTION_WIDTH,
+  SKILL_DESCRIPTION_WIDTH_TIGHT,
+  SKILL_NAME_STAGE_LIMIT,
+  clipSkillDescription,
+  skillsSection,
+  skillsSectionText,
+  type SkillLine,
+} from './skills.ts'
 export { DEFAULT_ROLE, DEFAULT_SECTIONS, ROLE_SECTIONS } from './defaults.ts'
 export type { RoleId } from './defaults.ts'
 export { renderTemplate } from './template.ts'

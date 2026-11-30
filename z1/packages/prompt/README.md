@@ -49,6 +49,16 @@ const prompt = buildPrompt({
 })
 ```
 
+The one conditional section is `core.skills`, built by `skillsSection` from the
+`skills` option. A turn with installed skills lists their names and one clipped
+description each inside `<available_skills>`, and points the model at the
+`skill.load` tool for the body; a run with no skills has no such section at all,
+so its prompt is unchanged. The section is optional and capped at 6000
+characters (≈1500 tokens), degrading in one direction: 160-character
+descriptions, then 60-character ones, then names only, then the first 250 names.
+It sits at priority 33, after "Working context" and before the current-facts
+policy, so a bloated skill install can never cost the run a required rule.
+
 ## Budget
 
 `tokens` is `ceil(chars / 4)` per section. Over `budgetTokens` (default 6000),

@@ -205,7 +205,13 @@ const liveRunProcesses = new Map<number, ChildProcess>()
  */
 const liveRunProcessesByOwner = new Map<RunProcessOwner, Set<ChildProcess>>()
 
-/** Signal the child's process group, falling back to the child alone. */
+/**
+ * Signal a child's process group, falling back to the child alone.
+ *
+ * Exported as {@link signalProcessGroup} so a host child that is *not* a
+ * `process.run` call — an MCP server — is signalled exactly the way a module
+ * child is: the group, not the pid, so a wrapper script's own child goes too.
+ */
 function signalGroupOf(child: ChildProcess, signal: NodeJS.Signals): void {
   const pid = child.pid
   if (pid === undefined) return
@@ -317,6 +323,49 @@ function unregisterRunProcess(
   if (children === undefined) return
   children.delete(child)
   if (children.size === 0) liveRunProcessesByOwner.delete(owner)
+}
+
+/**
+ * Signal a host child's process group, falling back to the child alone.
+ *
+ * The one export a package that spawns its own long-lived child needs, and the
+ * reason it does not grow a registry of its own: `detached: true` makes the
+ * child a group leader, and only `-pid` reaches what the child itself started.
+ */
+export function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  signalGroupOf(child, signal)
+}
+
+/**
+ * Adopt a child this package spawned into the host's live-child registry.
+ *
+ * Registered with **no owner**, because an MCP server belongs to no execution
+ * and no service call: it is one child per configured server, for the life of
+ * the process. That is enough for what the registry is for — `process.on('exit')`
+ * SIGKILLs the group even when `runtime.close()` never ran (a crash, an
+ * unhandled rejection), and `killAllRunProcesses` sweeps it on a module-worker
+ * dispose. Losing a server that way is survivable by design: the supervisor
+ * treats an unexpected `exit` as a failed start and restarts on the next call
+ * with capped backoff, so a sweep costs a spawn, not a session.
+ *
+ * The entry is dropped on `exit`/`error`, under the same identity guard the
+ * registry uses internally, so a reused pid is never signalled.
+ */
+export function trackHostChild(child: ChildProcess): void {
+  const pid = child.pid
+  if (pid === undefined) return
+  registerRunProcess(child, pid, undefined)
+  child.once('exit', () => {
+    unregisterRunProcess(child, pid, undefined)
+  })
+  child.once('error', () => {
+    unregisterRunProcess(child, pid, undefined)
+  })
+}
+
+/** Drop a child {@link trackHostChild} adopted, without signalling it. */
+export function untrackHostChild(child: ChildProcess): void {
+  unregisterRunProcess(child, child.pid, undefined)
 }
 
 /**

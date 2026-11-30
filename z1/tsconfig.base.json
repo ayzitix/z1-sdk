@@ -73,6 +73,12 @@
       "@z1/node-host": [
         "./packages/node-host/src/index.ts"
       ],
+      "@z1/mcp": [
+        "./packages/mcp/src/index.ts"
+      ],
+      "@z1/skills": [
+        "./packages/skills/src/index.ts"
+      ],
       "@z1/prompt": [
         "./packages/prompt/src/index.ts"
       ],
