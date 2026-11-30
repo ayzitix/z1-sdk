@@ -64,6 +64,11 @@ export type UnavailableReason =
 	| 'disabled'
 	/** No `node_modules/typescript` above the file, or no `typescript` option. */
 	| 'no-typescript'
+	/**
+	 * There is a compiler, and loading it would run the workspace's code: it is
+	 * untrusted, or it changed since it was trusted (§`@z1/lsp/trust`).
+	 */
+	| 'untrusted'
 	/** The child exited or was killed. */
 	| 'exit'
 	/** The child did not answer within the check deadline. */
@@ -95,7 +100,20 @@ export interface UnavailableDetail {
 	readonly message?: string
 	/** How many times the checker was started, for the exhausted sentence. */
 	readonly starts?: number
+	/** The compiler that was refused, absolute; set for `untrusted`. */
+	readonly typescript?: string
+	/** Why the compiler was refused: never trusted, or changed since it was. */
+	readonly trust?: CompilerRefusal
 }
+
+/**
+ * The two refusals a workspace compiler can get (§`@z1/lsp/trust`).
+ *
+ * They are distinct states rather than one, because they are distinct facts:
+ * `untrusted` means nobody ever approved this directory, `changed` means the
+ * bytes are not the ones that were approved.
+ */
+export type CompilerRefusal = 'untrusted' | 'changed'
 
 /** What one check answered. */
 export type CheckResult =

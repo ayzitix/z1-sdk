@@ -23,7 +23,7 @@
 import { basename, relative, resolve, sep } from 'node:path'
 
 import { groupDigits } from './render.js'
-import type { UnavailableDetail } from './types.js'
+import type { CompilerRefusal, UnavailableDetail } from './types.js'
 
 /** The tool's public name; every answer below starts with it. */
 export const TOOL = 'lsp.diagnostics'
@@ -111,6 +111,18 @@ export function unavailableNoTypescript(shown: string, from: string): string {
 	return `${TOOL}: ${shown} — unavailable: this workspace has no typescript (looked for node_modules/typescript from ${from} up); install it with "npm i -D typescript"`
 }
 
+/**
+ * The workspace's own compiler is there and was not trusted to run (§D.4).
+ *
+ * This is the answer to the attack the trust record exists for: a cloned
+ * repository's `node_modules/typescript` executes at the first `.ts` edit, so it
+ * does not execute at all until a person said so. The sentence names the file
+ * that would have run and the one word that allows it.
+ */
+export function unavailableUntrusted(shown: string, compiler: string, refusal: CompilerRefusal): string {
+	return `${TOOL}: ${shown} — unavailable: this workspace's own typescript (${compiler}) ${trustClause(refusal)}; set Z1_TRUST_CONFIG=1 to trust this directory`
+}
+
 /** `the checker exited (code 3)` or `the checker was killed (SIGKILL)`. */
 export function checkerGone(detail: UnavailableDetail): string {
 	if (detail.signal !== undefined && detail.signal !== null) {
@@ -168,11 +180,32 @@ export function appendExhausted(starts: number): string {
 	return `diagnostics unavailable: the checker failed ${String(starts)} times; diagnostics are off for the rest of this session.`
 }
 
+/**
+ * The workspace's compiler was refused, so nothing was checked (§D.4).
+ *
+ * Not "diagnostics are off for the rest of this session" like the failures
+ * above: this one is a decision the person can reverse in a second, and the
+ * sentence says how.
+ */
+export function appendUntrusted(compiler: string, refusal: CompilerRefusal): string {
+	return `diagnostics unavailable: this workspace's own typescript (${compiler}) ${trustClause(refusal)}; set Z1_TRUST_CONFIG=1 to trust this directory.`
+}
+
 // --- stderr warnings (once per session per reason) ------------------------
 
 /** No compiler in the workspace. Silence for the model, one line for the person. */
 export function warnNoTypescript(from: string): string {
 	return `lsp: this workspace has no typescript (looked for node_modules/typescript from ${from} up); diagnostics are off for the rest of this session`
+}
+
+/**
+ * The workspace's compiler is not trusted, so it was never loaded (§D.5).
+ *
+ * One line, once per session, naming the file a person has to decide about: the
+ * alternative is a warning per edit for a repository nobody trusted yet.
+ */
+export function warnUntrusted(compiler: string, refusal: CompilerRefusal): string {
+	return `lsp: ${compiler} ${trustClause(refusal)}: a workspace's own compiler runs its code; set Z1_TRUST_CONFIG=1 to trust this directory`
 }
 
 /**
@@ -186,6 +219,17 @@ export function warnNoTypescript(from: string): string {
 export function warnExited(detail: UnavailableDetail, tail: string, beforeReady = false): string {
 	const head = `lsp: ${checkerGone(detail)}${beforeReady ? ' before it was ready' : ''}`
 	return tail.length > 0 ? `${head}: ${clipTail(tail)}` : head
+}
+
+/**
+ * The child never finished the handshake and was stopped at the cap (§D.3).
+ *
+ * A killed child has no exit code, so this sentence quotes the cap that expired
+ * instead of one: the two failures a checker can have before it is ready — it
+ * exited itself, or it never started — must not read as the same fact.
+ */
+export function warnStartTimeout(ms: number): string {
+	return `lsp: the checker did not start within ${String(ms)} ms and was stopped`
 }
 
 /** The child hung and was stopped (§D.5). */
@@ -212,4 +256,9 @@ export function warnDuplicateTool(): string {
 function clipTail(tail: string): string {
 	const flat = tail.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
 	return flat.length <= 200 ? flat : `${flat.slice(0, 199).trimEnd()}…`
+}
+
+/** The clause every refusal shares, so its four sentences cannot drift apart. */
+function trustClause(refusal: CompilerRefusal): string {
+	return refusal === 'changed' ? 'has changed since it was trusted' : 'has not been trusted to run'
 }

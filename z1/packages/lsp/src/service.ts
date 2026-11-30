@@ -39,6 +39,7 @@ import {
 	appendExited,
 	appendProject,
 	appendTimeout,
+	appendUntrusted,
 	badFile,
 	badMax,
 	badSeverity,
@@ -59,6 +60,7 @@ import {
 	unavailableNoTypescript,
 	unavailableProject,
 	unavailableTimeout,
+	unavailableUntrusted,
 	warnDuplicateTool,
 } from './errors.js'
 import {
@@ -181,6 +183,13 @@ export function createDiagnosticsToolService(
 			case 'no-typescript':
 				// A workspace without a compiler is normal: silence, one stderr line.
 				return undefined
+			case 'untrusted':
+				// Not silence: the compiler is there and this run refused to load it,
+				// which is a fact about the workspace the model must not guess at.
+				return appendUntrusted(
+					shownPath(workspace, detail.typescript ?? workspace),
+					detail.trust ?? 'untrusted',
+				)
 			case 'exit':
 				return appendExited(detail)
 			case 'exhausted':
@@ -424,6 +433,12 @@ export function createDiagnosticsToolService(
 				return unavailableDisabled(shown)
 			case 'no-typescript':
 				return unavailableNoTypescript(shown, shown)
+			case 'untrusted':
+				return unavailableUntrusted(
+					shown,
+					shownPath(workspace, answer.detail.typescript ?? workspace),
+					answer.detail.trust ?? 'untrusted',
+				)
 			case 'exit':
 			case 'exhausted':
 				return unavailableExited(shown, answer.detail)

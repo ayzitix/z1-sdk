@@ -11,14 +11,20 @@
  *
  * Three decisions are worth knowing before reading it:
  *
- * 1. **The workspace's own compiler.** `typescript` is resolved from the edited
- *    file upward (or from the `--typescript` hint), never from z1's install. The
- *    diagnostics a model reads are produced by the version the project's own
- *    `tsc` would use; when a separately installed server disagrees with that, the
- *    agent and the gate disagree and nobody can debug it (§A.1 reason 2). Missing
- *    it is not an error here: the child says `{"fatal":"no-typescript"}` and exits
- *    `3`, which the host turns into silence for the model and one warning for the
- *    person (§D.4).
+ * 1. **The compiler is handed over, never looked up.** This child loads the
+ *    `typescript` its host names on the command line and nothing else. It used
+ *    to resolve `typescript` from the workspace itself, which is the whole of the
+ *    P0 this file was fixed for: `require` of `node_modules/typescript/lib/
+ *    typescript.js` runs that file's top level, and a cloned repository decides
+ *    what is there. Who may be trusted is the host's question — it is the process
+ *    that has the person in front of it, the `Z1_TRUST_CONFIG=1` and the trust
+ *    record (`@z1/lsp/trust`) — so the child does no walking of its own and a
+ *    workspace cannot get code executed by writing a `node_modules`. The
+ *    diagnostics a model reads are still produced by the project's own `tsc`
+ *    version: the host resolved it from the edited file upward, never from z1's
+ *    install (§A.1 reason 2). A missing argument is a fatal
+ *    `{"fatal":"no-typescript"}` and exit `3`, like every other way this child
+ *    can have no compiler; the host answers that before it spawns anything.
  * 2. **The child reads the file itself** (`readFileSync`, then the 1 MiB and NUL
  *    rules of §C.3). The host never sends file text: no megabyte frames, no
  *    host-side read of source bytes, and the compiler sees exactly what the edit
@@ -165,29 +171,13 @@ function fatal(reason: string, message: string): never {
 const requireFromHere = createRequire(import.meta.url)
 
 /**
- * Resolve the workspace's `typescript`, honouring the host's hint first.
+ * A `--typescript` value may be the compiler's entry file, its package
+ * directory, or a directory whose `node_modules` holds it — the three things a
+ * host naturally has when it resolved one.
  *
- * The hint exists for the tests (§G: "points the engine at the repo's own
- * `typescript` through the engine's `typescript` option — no symlink, no
- * network") and for a host that already knows where the compiler is. Without it
- * the lookup is `require.resolve` from the file's own directory, which is the
- * same walk a project's `tsc` would do.
- */
-function resolveTypeScript(from: string, hint: string | undefined): string | undefined {
-	if (hint !== undefined && hint.length > 0) {
-		const direct = pickTypeScript(hint)
-		if (direct !== undefined) return direct
-	}
-	try {
-		return requireFromHere.resolve('typescript', { paths: [from] })
-	} catch {
-		return undefined
-	}
-}
-
-/**
- * A hint may be the `typescript` package directory, its `lib/typescript.js`, or
- * a directory to resolve from — the three things a caller naturally has.
+ * A file is taken as given, whatever it is called: the host resolved it, vetted
+ * it and named it, and a `typescript` whose entry is not `*.js` is still the
+ * compiler this child was told to load.
  *
  * The `name` test, not merely "there is a package.json here", because a
  * workspace root also has one and requiring it would answer the workspace's own
@@ -195,7 +185,7 @@ function resolveTypeScript(from: string, hint: string | undefined): string | und
  */
 function pickTypeScript(hint: string): string | undefined {
 	const absolute = resolve(hint)
-	if (absolute.endsWith('.js') && existsSync(absolute)) return absolute
+	if (isFile(absolute)) return absolute
 	if (existsSync(join(absolute, 'lib', 'typescript.js'))) return absolute
 	const packageJson = join(absolute, 'package.json')
 	if (existsSync(packageJson)) {
@@ -213,15 +203,22 @@ function pickTypeScript(hint: string): string | undefined {
 	}
 }
 
-// A check re-resolves per file inside the host's preflight, so this first lookup
-// only has to prove a compiler exists before the child announces itself ready;
-// the workspace is the honest starting point for that.
-const typescriptPath = resolveTypeScript(workspace, tsHint)
-if (typescriptPath === undefined) {
+// The one place this child can execute somebody else's code, and it loads only
+// the file its host named. `workspace` is data — it is the repository being
+// edited, written by whoever wrote it — so no `node_modules/typescript` is ever
+// resolved from it here: the walking, the trust decision and the consent all
+// belong to the host (`engine.ts`, `trust.ts`), which is the process with the
+// person in front of it.
+if (tsHint === undefined || tsHint.trim() === '') {
 	fatal(
 		'no-typescript',
-		`cannot resolve typescript from ${tsHint === undefined ? workspace : resolve(tsHint)}`,
+		'no --typescript: this checker loads only a compiler its host resolved and trusted, never one it finds in the workspace',
 	)
+}
+
+const typescriptPath = pickTypeScript(tsHint)
+if (typescriptPath === undefined) {
+	fatal('no-typescript', `cannot resolve typescript from ${resolve(tsHint)}`)
 }
 
 let ts: any

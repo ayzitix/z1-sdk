@@ -42,6 +42,7 @@ export {
 	LOG_ENV,
 	LOG_MAX_BYTES,
 	LSP_ENV,
+	LSP_GITIGNORE,
 	MAX_RESTARTS,
 	MAX_TIMEOUT_MS,
 	MIN_TIMEOUT_MS,
@@ -50,6 +51,7 @@ export {
 	createEngine,
 	isLoggingOn,
 	lspEnabled,
+	lspLogPath,
 } from './engine.js'
 export type { LspEngine, LspOptions } from './engine.js'
 
@@ -74,6 +76,7 @@ export {
 	unavailableNoTypescript,
 	unavailableProject,
 	unavailableTimeout,
+	unavailableUntrusted,
 } from './errors.js'
 
 export {
@@ -124,11 +127,23 @@ export {
 } from './stdio.js'
 export type { WorkerSpawnOptions, WorkerTransport, WorkerTransportHandlers } from './stdio.js'
 
+export {
+	TRUST_ENV,
+	TRUST_FILE_SCHEMA_VERSION,
+	checkCompilerTrust,
+	compilerDigest,
+	compilerTrustPath,
+	envTrustsCompiler,
+	recordCompilerTrust,
+} from './trust.js'
+export type { CompilerTrustCheck, CompilerTrustState } from './trust.js'
+
 export { WORKER_STARTUP_MS, WorkerExitError, WorkerFatalError, WorkerProtocolError, createWorkerClient } from './worker-client.js'
 export type { WorkerCheckAnswer, WorkerClient, WorkerClientOptions } from './worker-client.js'
 
 export type {
 	CheckResult,
+	CompilerRefusal,
 	Diagnostic,
 	DiagnosticsEngine,
 	EngineStatus,
