@@ -11,9 +11,22 @@ import WebSocket from 'ws'
 
 const BIN = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
 const HELLO = fileURLToPath(new URL('../../../examples/hello.graph.json', import.meta.url))
-/** The workspace-installed tsx shim; vitest runs from the `z1` package root. */
-const TSX = fileURLToPath(new URL('../../../node_modules/.bin/tsx', import.meta.url))
+/**
+ * The interpreter that runs this test, plus the loader that compiles the CLI's
+ * TypeScript. `node_modules/.bin/tsx` is a POSIX shell shim, and `spawn` cannot
+ * execute one on Windows, so the shim path is not an option here.
+ */
+const NODE = process.execPath
+const LOADER = ['--import', 'tsx']
 const TIMEOUT_MS = 20_000
+
+/**
+ * What `kill('SIGTERM')` leaves behind. On POSIX the CLI's handler closes the
+ * server and exits 0. On Windows the same call is TerminateProcess: no handler
+ * in the child runs and there is no exit code at all, so the signal itself is
+ * the record. The kill still proves the server stopped, which is the point.
+ */
+const STOPPED = process.platform === 'win32' ? -1 : 0
 
 /** `--port 0` hands the OS the choice, so the printed port is the real one. */
 interface ServeInfo {
@@ -49,7 +62,7 @@ interface Spawned {
 }
 
 function spawnServe(args: readonly string[]): Spawned {
-  const child = spawn(TSX, [BIN, 'serve', ...args], {
+  const child = spawn(NODE, [...LOADER, BIN, 'serve', ...args], {
     stdio: 'pipe',
     env: { ...process.env },
   })
@@ -136,9 +149,9 @@ describe('z1 serve', () => {
       peer.close()
     }
 
-    // SIGTERM is the documented stop: the server closes and the CLI exits 0.
+    // SIGTERM is the documented stop: the server closes and the CLI exits 0 on POSIX.
     child.kill('SIGTERM')
-    expect(await exited).toBe(0)
+    expect(await exited).toBe(STOPPED)
   }, TIMEOUT_MS)
 
   test('accepts --modules-dir and uses that store', async () => {
@@ -169,7 +182,7 @@ describe('z1 serve', () => {
     }
 
     spawned.child.kill('SIGTERM')
-    expect(await spawned.exited).toBe(0)
+    expect(await spawned.exited).toBe(STOPPED)
   }, TIMEOUT_MS)
 
   test('rejects a wrong token', async () => {
@@ -178,7 +191,7 @@ describe('z1 serve', () => {
       await expect(connect(info.url, 'not-the-token')).rejects.toThrow()
     } finally {
       child.kill('SIGTERM')
-      expect(await exited).toBe(0)
+      expect(await exited).toBe(STOPPED)
     }
   }, TIMEOUT_MS)
 
@@ -186,7 +199,7 @@ describe('z1 serve', () => {
     const dbPath = await tempDb()
     // Spawned directly: this one never prints a listening line, so there is no
     // first line to await (and no rejected promise left dangling).
-    const child = spawn(TSX, [BIN, 'serve', '--bogus', '--db', dbPath], {
+    const child = spawn(NODE, [...LOADER, BIN, 'serve', '--bogus', '--db', dbPath], {
       stdio: 'pipe',
       env: { ...process.env },
     })
