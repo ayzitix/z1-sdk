@@ -21,16 +21,22 @@
  * every restored file is re-hashed after it is written (`E_VERIFY`), because a
  * store that reports a restore it could not prove is worse than one that fails.
  *
+ * Containment is re-applied here rather than inherited from the signature: a
+ * manifest is signed, but a signature fixes where the bytes were captured and
+ * cannot see a junction that appeared since, so every target is re-resolved
+ * through the capture path's own guard before the first byte lands
+ * (`E_FORBIDDEN`).
+ *
  * @module @z1/checkpoints/rewind
  */
 
 import { mkdir, rename, rmdir, unlink } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute } from 'node:path'
 
 import { digestFile, readBlob, sameState, stateOf, writeOver } from './files.js'
 import { allocate, writeIndex, type IndexRead } from './index-file.js'
 import { readManifest } from './manifest.js'
-import { ownStateReason, type StorePaths } from './paths.js'
+import { ownStateReason, resolveTarget, type StorePaths } from './paths.js'
 import type { Signer } from './signing.js'
 import {
 	CheckpointError,
@@ -86,6 +92,26 @@ export function label(from: number, to: number): string {
 	return from === to
 		? `rewind · checkpoint ${String(from)}`
 		: `rewind · checkpoints ${String(to)}–${String(from)}`
+}
+
+/**
+ * The absolute path a recorded path may be written to, contained once more.
+ *
+ * Capture resolves every declared path through `resolveTarget`; a rewind must
+ * not be the one writer that skips it. A signature proves where the bytes were
+ * captured and nothing about the tree they land in, so a manifest naming
+ * `../../outside.txt` — or a `proj` that became `mklink /J proj C:\…\.ssh`
+ * after the checkpoint — would otherwise be joined onto the workspace and
+ * written through. `resolveTarget` re-realpaths the parent here for the same
+ * reason it does at capture; a path this build could not have recorded is
+ * refused rather than normalised, because a manifest names a workspace-relative
+ * path or it is not a manifest.
+ */
+async function rewindTarget(paths: StorePaths, recorded: string): Promise<string> {
+	if (isAbsolute(recorded) || recorded.split(/[/\\]/).includes('..')) {
+		throw new CheckpointError('E_FORBIDDEN', `${recorded} is outside the workspace`)
+	}
+	return (await resolveTarget(paths, recorded)).absolute
 }
 
 /** One path, merged across the whole range: what to undo, and what proves it. */
@@ -335,7 +361,14 @@ export async function planRewind(ctx: RewindContext, input: PlanInput): Promise<
  */
 async function classify(ctx: RewindContext, entry: Merged): Promise<RewindRow> {
 	const row: RewindRow = { path: entry.path, action: 'none', verdict: 'unchanged', entry: entry.high }
-	const target = join(ctx.paths.workspace, entry.path)
+	let target: string
+	try {
+		target = await rewindTarget(ctx.paths, entry.path)
+	} catch (error) {
+		row.verdict = 'forbidden'
+		row.reason = error instanceof Error ? error.message : String(error)
+		return row
+	}
 	const own = await ownStateReason(ctx.paths, target)
 	if (own !== undefined) {
 		row.verdict = 'forbidden'
@@ -446,7 +479,14 @@ async function classifyMove(
 		row.reason = 'the moved source has no recorded bytes'
 		return row
 	}
-	const here = await stateOf(join(ctx.paths.workspace, destination), entry.restore.blob !== null)
+	let here: Awaited<ReturnType<typeof stateOf>>
+	try {
+		here = await stateOf(await rewindTarget(ctx.paths, destination), entry.restore.blob !== null)
+	} catch (error) {
+		row.verdict = 'forbidden'
+		row.reason = error instanceof Error ? error.message : String(error)
+		return row
+	}
 	if (current.kind === 'file' && here.kind === 'absent') {
 		row.verdict = 'unchanged'
 		row.action = 'none'
@@ -528,6 +568,32 @@ export async function applyRewind(
 		}
 	}
 
+	// Where each row may write, contained before the first byte lands. The plan
+	// ran the same guard, but only this pass is certain what the tree looks like
+	// now — a junction swapped in since the plan is exactly the case it misses —
+	// and `resolveTarget` returns the parent's *real* path, so the writes below
+	// never traverse the junction at all.
+	const places = new Map<RewindRow, { target: string; from: string | undefined }>()
+	for (const row of work) {
+		try {
+			places.set(row, {
+				target: await rewindTarget(ctx.paths, row.path),
+				from: row.from === undefined ? undefined : await rewindTarget(ctx.paths, row.from),
+			})
+		} catch (error) {
+			report.refusal = refusal('E_FORBIDDEN', `${label(plan.from, plan.to)} · nothing was changed`, [
+				error instanceof Error ? error.message : String(error),
+			])
+			return report
+		}
+	}
+	/** The preflight above resolved every row in `work`; a miss is a bug here. */
+	const at = (row: RewindRow): { target: string; from: string | undefined } => {
+		const place = places.get(row)
+		if (place === undefined) throw new Error(`rewind: ${row.path} was not contained`)
+		return place
+	}
+
 	if (options.dryRun) {
 		report.ok = true
 		for (const row of work) {
@@ -554,7 +620,7 @@ export async function applyRewind(
 			.filter((row) => row.action === 'mkdir')
 			.sort((left, right) => depth(left.path) - depth(right.path))
 		for (const row of directoryRows) {
-			await mkdir(join(ctx.paths.workspace, row.path), { recursive: true })
+			await mkdir(at(row).target, { recursive: true })
 			report.restored.push(row.path)
 		}
 
@@ -566,7 +632,7 @@ export async function applyRewind(
 				report.skipped.push({ path: row.path, reason: 'no recorded bytes' })
 				continue
 			}
-			const target = join(ctx.paths.workspace, row.path)
+			const target = at(row).target
 			const bytes = await readBlob(ctx.paths, row.blob, row.size ?? 0)
 			await mkdir(dirname(target), { recursive: true })
 			await writeOver(target, bytes, row.mode ?? '0644', row.mtimeMs ?? Date.now())
@@ -583,7 +649,7 @@ export async function applyRewind(
 		}
 
 		for (const row of work.filter((item) => item.action === 'delete')) {
-			await unlink(join(ctx.paths.workspace, row.path)).catch((error: unknown) => {
+			await unlink(at(row).target).catch((error: unknown) => {
 				report.skipped.push({
 					path: row.path,
 					reason: (error as { code?: string }).code ?? 'cannot delete',
@@ -597,7 +663,7 @@ export async function applyRewind(
 			.sort((left, right) => depth(right.path) - depth(left.path))
 		for (const row of removals) {
 			try {
-				await rmdir(join(ctx.paths.workspace, row.path))
+				await rmdir(at(row).target)
 				report.deleted.push(row.path)
 			} catch {
 				report.skipped.push({ path: row.path, reason: 'the directory is not empty' })
@@ -605,9 +671,9 @@ export async function applyRewind(
 		}
 
 		for (const row of work.filter((item) => item.action === 'rename')) {
-			if (row.from === undefined) continue
-			const destination = join(ctx.paths.workspace, row.from)
-			const target = join(ctx.paths.workspace, row.path)
+			const destination = at(row).from
+			if (destination === undefined) continue
+			const target = at(row).target
 			const there = await stateOf(destination, row.blob !== null && row.blob !== undefined)
 			const matched =
 				row.blob === null || row.blob === undefined

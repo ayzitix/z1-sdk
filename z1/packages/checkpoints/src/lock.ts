@@ -15,13 +15,15 @@
  * and one atomic write, plus the blob copies a capture makes before it commits.
  * A holder that disappears is reclaimed once its lock is `staleMs` old, and the
  * token in the body is what stops a reclaimed holder from deleting the lock its
- * successor now owns (`@z1/session` uses the same rule).
+ * successor now owns (`@z1/session` uses the same rule). Until the body is
+ * written, that age comes from the file's own mtime: an empty lock is a holder
+ * in the middle of writing it, never evidence that nobody holds the lock.
  *
  * @module @z1/checkpoints/lock
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, unlink } from 'node:fs/promises'
+import { mkdir, open, readFile, stat, unlink } from 'node:fs/promises'
 
 import { LOCK_RETRY_MS, LOCK_STALE_MS, LOCK_WAIT_MS } from './types.js'
 import { CheckpointError } from './types.js'
@@ -30,7 +32,8 @@ import { CheckpointError } from './types.js'
 interface LockBody {
 	token: string
 	pid: number
-	at: number
+	/** When the body was written; absent from a body this build did not write. */
+	at: number | undefined
 }
 
 export interface LockOptions {
@@ -56,10 +59,33 @@ async function lockBody(path: string): Promise<LockBody | undefined> {
 		const record = parsed as Record<string, unknown>
 		if (typeof record['token'] !== 'string') return undefined
 		const at = record['at']
-		return { token: record['token'], pid: typeof record['pid'] === 'number' ? record['pid'] : -1, at: typeof at === 'number' ? at : 0 }
+		return {
+			token: record['token'],
+			pid: typeof record['pid'] === 'number' ? record['pid'] : -1,
+			at: typeof at === 'number' ? at : undefined,
+		}
 	} catch {
 		return undefined
 	}
+}
+
+/**
+ * How old the lock at `path` is, in ms; `undefined` when the name has gone.
+ *
+ * A body that does not parse is aged from the file's own mtime, never from
+ * `Number.POSITIVE_INFINITY`. The name is created one `await` before the body
+ * is written, so a live holder's lock is empty or half-written for exactly that
+ * long — and reading that stretch as "no holder" is what let a contender delete
+ * a lock whose owner was inside the section, then lose the owner's index update.
+ * The mtime is the create time, so such a lock stays young until it is `staleMs`
+ * old like any other; a holder that died before writing its body is reclaimed on
+ * that same budget rather than never.
+ */
+async function lockAgeMs(path: string): Promise<number | undefined> {
+	const held = await lockBody(path)
+	if (held?.at !== undefined) return Date.now() - held.at
+	const stats = await stat(path).catch(() => undefined)
+	return stats === undefined ? undefined : Date.now() - stats.mtimeMs
 }
 
 /**
@@ -82,12 +108,11 @@ export async function withLock<T>(options: LockOptions, body: () => Promise<T>):
 			handle = await open(options.path, 'wx')
 		} catch (error) {
 			if ((error as { code?: string }).code !== 'EEXIST') throw error
-			const held = await lockBody(options.path)
-			const age = held === undefined ? Number.POSITIVE_INFINITY : Date.now() - held.at
-			if (age > staleMs) {
-				// A holder that never wrote a body, or one long gone. Its token is
-				// unknown, so the unlink cannot delete a live successor's lock
-				// twice: a successor re-creates the name before anyone else can.
+			const age = await lockAgeMs(options.path)
+			if (age !== undefined && age > staleMs) {
+				// Past the budget with a body this build cannot read: a holder that
+				// died before writing one, or one long gone. Its token is unknown,
+				// so this is the one unlink that the token cannot guard.
 				await unlink(options.path).catch(() => {})
 				continue
 			}
