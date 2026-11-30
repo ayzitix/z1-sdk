@@ -68,6 +68,12 @@ export function createMockRuntimeServices(
     llm: {
       async chat(request: ChatRequest, onDelta?: (delta: ChatDelta) => void): Promise<ChatResult> {
         chatCalls.push(request)
+        // A mock that pretends to see is worse than one that says no: prose
+        // about a screenshot it never received is the silent drop the image
+        // path exists to prevent, and the CLI's default model is this one.
+        if (request.messages.some((message) => (message.parts?.length ?? 0) > 0)) {
+          throw new Error('the mock provider does not accept images; use a vision model')
+        }
         // A terminating agent: once a tool result is in the transcript the mock
         // answers with plain text, so a loop graph stops instead of looping.
         if (hasToolMessage(request.messages)) {

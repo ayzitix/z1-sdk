@@ -248,6 +248,43 @@ describe('withToolGate', () => {
     const services = createMockRuntimeServices()
     expect(withToolGate(services, undefined)).toBe(services)
   })
+
+  test('mutations pass through to the service underneath', async () => {
+    const asked: Array<{ name: string; args: Json }> = []
+    const service: ToolService = {
+      async call() {
+        return null
+      },
+      async list() {
+        return [{ name: 'write', parameters: {} }]
+      },
+      async mutations(name, args) {
+        asked.push({ name, args })
+        if (name !== 'write') return []
+        return [{ path: String((args as Record<string, Json>)['path'] ?? ''), op: 'write' }]
+      },
+    }
+    const gated = gateToolService(service, ['write'])
+
+    // The gate decides what may be dispatched, never what a call changes: the
+    // declaration is asked of the service the call would reach, unchanged.
+    expect(await gated.mutations?.('write', { path: 'src/a.ts' })).toEqual([
+      { path: 'src/a.ts', op: 'write' },
+    ])
+    expect(asked).toEqual([{ name: 'write', args: { path: 'src/a.ts' } }])
+  })
+
+  test('a service without mutations leaves the gate without one', () => {
+    const service: ToolService = {
+      async call() {
+        return null
+      },
+      async list() {
+        return []
+      },
+    }
+    expect(gateToolService(service, ['echo']).mutations).toBeUndefined()
+  })
 })
 
 describe('the run graph gate', () => {

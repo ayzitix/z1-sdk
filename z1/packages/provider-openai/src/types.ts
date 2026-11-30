@@ -1,3 +1,5 @@
+import type { ArtifactService } from '@z1/runtime'
+
 /** Retry policy for transient upstream failures (429, 5xx, network errors). */
 export interface OpenAiRetryOptions {
   /** Total attempts, including the first one. `1` disables retry. Default 3. */
@@ -20,4 +22,18 @@ export interface OpenAiProviderOptions {
   retry?: OpenAiRetryOptions
   /** Cancels in-flight requests and any pending retry backoff. */
   signal?: AbortSignal
+  /**
+   * Where an image part's bytes live. A request that carries images reads them
+   * here at request-build time; without a store such a request fails with the
+   * "not in this run's artifact store" refusal rather than sending an empty
+   * image.
+   */
+  artifacts?: ArtifactService
+  /**
+   * Whether a model accepts images. Defaults to `@z1/node`'s built-in table
+   * with no environment, so a directly constructed service still refuses a
+   * text-only model instead of sending it a picture; the provider registry
+   * passes a closure over the configured environment.
+   */
+  isVisionModel?: (provider: string, model: string) => boolean
 }

@@ -30,6 +30,7 @@ test('registers every SPEC §7 node at 1.0.0', () => {
     'z1.flow.loop',
     'z1.flow.map',
     'z1.graph.subgraph',
+    'z1.image.parts',
     'z1.llm.chat',
     'z1.llm.model',
     'z1.memory.context',

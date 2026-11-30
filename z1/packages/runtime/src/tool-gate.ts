@@ -106,6 +106,15 @@ export function gateToolService(
       // must describe the same toolset.
       return (await tools.list()).filter((schema) => names.has(schema.name))
     },
+    // The gate decides which names this run may call, never which paths a call
+    // changes: the declaration is the inner service's answer, forwarded so a
+    // checkpoint layer above the gate still sees it.
+    ...(tools.mutations === undefined
+      ? {}
+      : {
+          mutations: async (name: string, args: Json) =>
+            (await tools.mutations?.(name, args)) ?? [],
+        }),
   }
 }
 

@@ -17,6 +17,7 @@
     "src"
   ],
   "dependencies": {
+    "@z1/node": "workspace:*",
     "@z1/provider-openai": "workspace:*",
     "@z1/runtime": "workspace:*"
   }

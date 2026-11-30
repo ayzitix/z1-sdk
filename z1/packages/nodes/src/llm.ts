@@ -4,6 +4,7 @@ import {
   type ChatMessage,
   type ChatRequest,
   type Json,
+  type MessagePart,
   type ModelHandle,
   type NodeDefinition,
   type ToolCall,
@@ -16,6 +17,7 @@ import {
   inputValues,
   isRecord,
   jsonValue,
+  messagePartSchema,
   NODE_VERSION,
 } from './shared.ts'
 
@@ -28,6 +30,7 @@ const toolCallSchema = z.object({
 const chatMessageSchema = z.object({
   role: z.enum(['system', 'user', 'assistant', 'tool']),
   content: z.string(),
+  parts: z.array(messagePartSchema).optional(),
   toolCallId: z.string().optional(),
   toolCalls: z.array(toolCallSchema).optional(),
 })
@@ -109,6 +112,19 @@ function toChatMessages(value: Json | undefined): ChatMessage[] {
     if (role !== 'system' && role !== 'user' && role !== 'assistant' && role !== 'tool') continue
 
     const message: ChatMessage = { role, content }
+    const parts = toMessageParts(entry['parts'], index)
+    if (parts.length > 0) {
+      // A provider never returns an image and a system prompt has no bytes to
+      // show, so a part on either role is a graph bug. Sending it would either
+      // be dropped by the provider or reject the whole transcript, so name the
+      // entry here, in the same shape as the content error above.
+      if (role === 'system' || role === 'assistant') {
+        throw new Error(
+          `z1.llm.chat: ${article(role)} message cannot carry images (index ${String(index)})`,
+        )
+      }
+      message.parts = parts
+    }
     const toolCallId = entry['toolCallId']
     if (typeof toolCallId === 'string') message.toolCallId = toolCallId
     const toolCalls = toToolCalls(entry['toolCalls'])
@@ -116,6 +132,33 @@ function toChatMessages(value: Json | undefined): ChatMessage[] {
     messages.push(message)
   }
   return messages
+}
+
+/** `a system`, `an assistant`: the role is data, but the sentence still reads. */
+function article(role: string): string {
+  return /^[aeiou]/i.test(role) ? `an ${role}` : `a ${role}`
+}
+
+/**
+ * Rebuilds the typed parts from their wire value.
+ *
+ * A malformed part throws instead of being skipped: dropping one image from a
+ * message the user attached is exactly the silent loss this whole path exists
+ * to make impossible.
+ */
+function toMessageParts(value: Json | undefined, index: number): MessagePart[] {
+  if (value === undefined) return []
+  const parts: MessagePart[] = []
+  for (const entry of Array.isArray(value) ? value : []) {
+    const parsed = messagePartSchema.safeParse(entry)
+    if (!parsed.success) {
+      throw new Error(
+        `z1.llm.chat: message part is not an image part (index ${String(index)}, ${String(parsed.error.issues[0]?.message ?? 'invalid')})`,
+      )
+    }
+    parts.push(parsed.data as MessagePart)
+  }
+  return parts
 }
 
 const model = defineNode({

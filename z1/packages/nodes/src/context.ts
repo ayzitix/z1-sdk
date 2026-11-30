@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { defineNode, type Json, type NodeDefinition } from '@z1/node'
+import { defineNode, estimateImageTokens, type Json, type NodeDefinition } from '@z1/node'
 import {
   asJson,
   dataPort,
@@ -54,14 +54,46 @@ export function estimateMessages(
 ): number {
   let ascii = 0
   let wide = 0
+  let images = 0
   for (const message of messages) {
-    const text = JSON.stringify(message) ?? ''
+    const { text, imageTokens } = withoutParts(message)
     for (let index = 0; index < text.length; index += 1) {
       if (text.charCodeAt(index) < 0x80) ascii += 1
       else wide += 1
     }
+    images += imageTokens
   }
-  return Math.ceil(ascii / charsPerToken) + wide
+  // An image costs what its pixels cost, not what its digest's JSON costs: the
+  // ~140 characters of a part would be 35 tokens for a picture a provider
+  // charges up to 1600 for, which is the direction that silently overflows a
+  // window. The part is written down here so a reader can see the choice.
+  return Math.ceil(ascii / charsPerToken) + wide + images
+}
+
+/**
+ * The message's text without its parts, plus what its parts really cost.
+ *
+ * Dropping `parts` before stringifying is what makes the count honest: counting
+ * both the JSON and the pixels would charge one image twice.
+ */
+function withoutParts(message: Json): { text: string; imageTokens: number } {
+  if (!isRecord(message) || !Array.isArray(message['parts'])) {
+    return { text: JSON.stringify(message) ?? '', imageTokens: 0 }
+  }
+  let imageTokens = 0
+  for (const part of message['parts']) {
+    if (!isRecord(part)) continue
+    const width = part['width']
+    const height = part['height']
+    if (typeof width === 'number' && typeof height === 'number') {
+      imageTokens += estimateImageTokens(width, height)
+    }
+  }
+  const rest: Record<string, Json> = {}
+  for (const [key, value] of Object.entries(message)) {
+    if (key !== 'parts') rest[key] = value
+  }
+  return { text: JSON.stringify(rest) ?? '', imageTokens }
 }
 
 function usageTokens(value: Json | undefined): number | undefined {

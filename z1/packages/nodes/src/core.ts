@@ -7,6 +7,7 @@ import {
   inputValues,
   isRecord,
   jsonValue,
+  messagePartSchema,
   NODE_VERSION,
 } from './shared.ts'
 
@@ -121,6 +122,7 @@ const toolCallSchema = z.object({
 export const messageSchema = z.object({
   role: ROLE,
   content: z.string(),
+  parts: z.array(messagePartSchema).optional(),
   toolCallId: z.string().optional(),
   toolCalls: z.array(toolCallSchema).optional(),
 })
@@ -191,6 +193,10 @@ const message = defineNode({
   inputs: [
     flowPort('in'),
     dataPort('content', jsonValue),
+    // Parts ride beside the text, never inside it: `content` stays a string for
+    // every reader that has one, and a message with images and no words keeps
+    // an empty `content`.
+    dataPort('parts', z.array(messagePartSchema), false),
     dataPort('toolCallId', z.string(), false),
     dataPort('toolCalls', z.array(toolCallSchema), false),
   ],
@@ -202,6 +208,8 @@ const message = defineNode({
     const result: Record<string, Json> = { role: ctx.config.role, content: text }
 
     // Absent keys are omitted so the executor's message shape stays exact.
+    const parts = values['parts']
+    if (Array.isArray(parts) && parts.length > 0) result['parts'] = parts
     const toolCallId = values['toolCallId']
     if (typeof toolCallId === 'string') result['toolCallId'] = toolCallId
     const toolCalls = values['toolCalls']

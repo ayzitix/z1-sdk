@@ -1,5 +1,12 @@
 import type { GraphDocument, GraphEdge, GraphNode } from '@z1/graph'
-import type { ChatMessage, Json, ModelHandle, ToolSchema } from '@z1/node'
+import {
+  checkImageParts,
+  type ChatMessage,
+  type Json,
+  type MessagePart,
+  type ModelHandle,
+  type ToolSchema,
+} from '@z1/node'
 import {
   DEFAULT_SECTIONS,
   ROLE_SECTIONS,
@@ -52,6 +59,15 @@ export interface AgentGraphOptions {
    * message, so a caller may pass a whole loop transcript verbatim.
    */
   history?: readonly ChatMessage[]
+  /**
+   * Images this turn's user message carries, in order.
+   *
+   * They land on the seed's own user message and nowhere else — not on the
+   * history, not on a later iteration — so a second turn never re-sends the
+   * first turn's pictures. Capped by `checkImageParts`, which refuses rather
+   * than trimming: half a screenshot is not a smaller screenshot.
+   */
+  parts?: readonly MessagePart[]
 }
 
 function node(id: string, type: string, x: number, y: number, config: Json = {}): GraphNode {
@@ -128,6 +144,28 @@ function toolsJson(tools: readonly ToolSchema[]): Json {
 }
 
 /**
+ * Image parts as node config.
+ *
+ * A digest plus four numbers: no bytes, so a seed stays small enough to journal
+ * and to estimate. The field-by-field copy has the same reason as
+ * {@link historyJson}'s: `ImagePart` is an interface, not `Json`.
+ */
+function partsJson(parts: readonly MessagePart[]): Json {
+  return parts.map((part): Json => {
+    const entry: Record<string, Json> = {
+      kind: part.kind,
+      mime: part.mime,
+      digest: part.digest,
+      bytes: part.bytes,
+      width: part.width,
+      height: part.height,
+    }
+    if (part.name !== undefined) entry['name'] = part.name
+    return entry
+  })
+}
+
+/**
  * History as node config. `ChatMessage` is an interface without an index
  * signature, so it is not assignable to `Json` (a cast through `unknown` would
  * only hide that). Copying field by field, like `toolsJson`, keeps the config
@@ -139,6 +177,9 @@ function historyJson(history: readonly ChatMessage[]): Json {
     .filter((message) => message.role !== 'system')
     .map((message): Json => {
       const entry: Record<string, Json> = { role: message.role, content: message.content }
+      if (message.parts !== undefined && message.parts.length > 0) {
+        entry['parts'] = partsJson(message.parts)
+      }
       if (message.toolCallId !== undefined) entry['toolCallId'] = message.toolCallId
       if (message.toolCalls !== undefined) {
         entry['toolCalls'] = message.toolCalls.map(
@@ -165,6 +206,10 @@ function buildToolMapBody(): GraphDocument {
       node('itemArgs', 'z1.core.get', 220, 0, { path: 'item.arguments' }),
       node('itemId', 'z1.core.get', 220, 120, { path: 'item.id' }),
       node('mapCall', 'z1.tool.call', 440, 0),
+      // The one split between a tool result's text and the image parts it
+      // carries: the clip node below owns text and must never see a part, and
+      // the message node needs the parts beside the text, not inside it.
+      node('mapParts', 'z1.image.parts', 495, 0),
       // A tool result becomes message content; clipping here bounds the
       // transcript without changing what the tool returned on disk.
       node('mapClip', 'z1.ctx.clip', 550, 0),
@@ -177,16 +222,21 @@ function buildToolMapBody(): GraphDocument {
       data('m3', 'mapInput', 'value', 'itemId', 'value'),
       data('m4', 'itemName', 'value', 'mapCall', 'name'),
       data('m5', 'itemArgs', 'value', 'mapCall', 'args'),
-      data('m6', 'mapCall', 'result', 'mapClip', 'value'),
-      data('m6b', 'mapClip', 'value', 'mapMessage', 'content'),
+      data('m6', 'mapCall', 'result', 'mapParts', 'value'),
+      data('m6b', 'mapParts', 'text', 'mapClip', 'value'),
       data('m6c', 'itemName', 'value', 'mapClip', 'name'),
+      // The clipped text is the message content, as before; the parts ride
+      // beside it rather than inside it.
+      data('m6d', 'mapClip', 'value', 'mapMessage', 'content'),
+      data('m6e', 'mapParts', 'parts', 'mapMessage', 'parts'),
       data('m7', 'itemId', 'value', 'mapMessage', 'toolCallId'),
       data('m8', 'mapMessage', 'message', 'mapOut', 'value'),
       flow('mf1', 'mapInput', 'out', 'itemName', 'in'),
       flow('mf2', 'itemName', 'out', 'itemArgs', 'in'),
       flow('mf3', 'itemArgs', 'out', 'itemId', 'in'),
       flow('mf4', 'itemId', 'out', 'mapCall', 'in'),
-      flow('mf5', 'mapCall', 'out', 'mapClip', 'in'),
+      flow('mf5', 'mapCall', 'out', 'mapParts', 'in'),
+      flow('mf5a', 'mapParts', 'out', 'mapClip', 'in'),
       flow('mf5b', 'mapClip', 'out', 'mapMessage', 'in'),
       flow('mf6', 'mapMessage', 'out', 'mapOut', 'in'),
     ],
@@ -453,6 +503,12 @@ export function buildAgentGraph(options: AgentGraphOptions): GraphDocument {
   // unknown one is rejected with the role list instead of failing later on an
   // undefined section lookup.
   templateRole(options.role)
+  // Refused here, before a runtime is opened, so no caller can smuggle a fifth
+  // image or a ninth megabyte past whatever surface collected them. The console
+  // checks the same function at attach time; this is the authority.
+  const turnParts = options.parts ?? []
+  const imageProblem = checkImageParts(turnParts)
+  if (imageProblem !== undefined) throw new Error(imageProblem)
   const prompt = promptChain(options)
   // The transcript is data the caller owns, so it is put in the seed here where
   // that node is built, instead of a post-hoc patch of the finished document.
@@ -473,6 +529,9 @@ export function buildAgentGraph(options: AgentGraphOptions): GraphDocument {
       node('promptEmpty', 'z1.core.const', 660, -300, { value: [] }),
       node('promptHead', 'z1.core.concat', 1100, -300),
       node('seedEmpty', 'z1.core.const', 660, 120, { value: seedValue }),
+      // This turn's images, as a branch-local constant: they reach `userMessage`
+      // and nothing else, so an iteration of the loop cannot pick them up.
+      node('turnParts', 'z1.core.const', 440, 120, { value: partsJson(turnParts) }),
       node('seedUser', 'z1.core.concat', 880, 120),
       node('seed', 'z1.core.concat', 1320, 0),
       node('loop', 'z1.flow.loop', 1540, 0, {
@@ -495,6 +554,7 @@ export function buildAgentGraph(options: AgentGraphOptions): GraphDocument {
     ],
     edges: [
       data('d1', 'input', 'value', 'userMessage', 'content'),
+      data('d1p', 'turnParts', 'value', 'userMessage', 'parts'),
       data('d12', 'promptStack', 'text', 'promptMessage', 'content'),
       data('d2', 'userMessage', 'message', 'seedUser', 'b'),
       data('d3', 'seedEmpty', 'value', 'seedUser', 'a'),

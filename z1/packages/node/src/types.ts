@@ -63,9 +63,50 @@ export interface ToolCall {
   arguments: Json
 }
 
+/**
+ * A non-text piece of one message.
+ *
+ * One kind today, so this is an alias rather than a union: `MessagePart` is the
+ * name the wire shapes and the graph carry, and a second kind (audio, a PDF
+ * page) becomes a union member without renaming anything.
+ */
+export type MessagePart = ImagePart
+
+/** The raster formats a part may carry. Sniffed from the bytes, never a name. */
+export type ImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
+
+export interface ImagePart {
+  /** Discriminant; the only value today. */
+  kind: 'image'
+  /** Sniffed from the bytes. The extension never decides. */
+  mime: ImageMime
+  /** sha256 of the stored bytes, lowercase hex: the `ArtifactService` key. */
+  digest: string
+  /** Byte length of those bytes, so a cap can be checked without a lookup. */
+  bytes: number
+  /** Pixel width and height, read from the same header walk as `mime`. */
+  width: number
+  height: number
+  /**
+   * Display name: workspace-relative when the file was inside the workspace,
+   * else the path as the person wrote it. At most 120 chars. Never sent to a
+   * provider; it exists so a reopened session can render the same row.
+   */
+  name?: string
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string
+  /**
+   * Non-text pieces of this message, in order.
+   *
+   * Legal on `user` and `tool` only: a provider never returns an image, and a
+   * system prompt has no bytes to show. The bytes never travel here — a part
+   * carries the digest of the stored bytes plus their size, so a transcript,
+   * a journal row and a context estimate stay the size they were.
+   */
+  parts?: readonly MessagePart[]
   toolCallId?: string
   toolCalls?: ToolCall[]
 }

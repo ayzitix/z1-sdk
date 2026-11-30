@@ -33,6 +33,23 @@ export function flowPort(id: string): PortSpec {
   return { kind: 'flow', id }
 }
 
+/**
+ * One image part, as it crosses a port.
+ *
+ * A port value is JSON, and a part is exactly that: a digest plus the numbers a
+ * row prints. The mime list is `@z1/node`'s, restated as literals because a zod
+ * enum needs a tuple; the type annotation is what keeps the two in step.
+ */
+export const messagePartSchema = z.object({
+  kind: z.literal('image'),
+  mime: z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']),
+  digest: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  width: z.number().int().nonnegative(),
+  height: z.number().int().nonnegative(),
+  name: z.string().optional(),
+})
+
 export function isRecord(value: unknown): value is Record<string, Json> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }

@@ -1,14 +1,19 @@
-import type {
-  ChatDelta,
-  ChatMessage,
-  ChatRequest,
-  ChatResult,
-  ChatUsage,
-  Json,
-  ToolCall,
-  ToolSchema,
+import {
+  formatSize,
+  isVisionModel,
+  visionRefusal,
+  type ChatDelta,
+  type ChatMessage,
+  type ChatRequest,
+  type ChatResult,
+  type ChatUsage,
+  type ImagePart,
+  type Json,
+  type MessagePart,
+  type ToolCall,
+  type ToolSchema,
 } from '@z1/node'
-import type { LlmService } from '@z1/runtime'
+import type { ArtifactService, LlmService } from '@z1/runtime'
 import {
   abortError,
   backoffMs,
@@ -68,9 +73,25 @@ interface WireRequestToolCall {
   function: { name: string; arguments: string }
 }
 
+/**
+ * One entry of an OpenAI-compatible `content` array.
+ *
+ * Only these two exist here: the protocol z1 speaks (`openai-completions`)
+ * accepts inline image URLs and nothing else, and a provider that wants a file
+ * id or a remote URL would receive data this process never checked.
+ */
+type WireContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } }
+
 interface WireRequestMessage {
   role: ChatMessage['role']
-  content: string
+  /**
+   * A string whenever the message carries no image, so every text-only request
+   * keeps the exact body (and therefore the exact hash) it had before parts
+   * existed.
+   */
+  content: string | WireContentPart[]
   tool_calls?: WireRequestToolCall[]
   tool_call_id?: string
 }
@@ -110,6 +131,8 @@ export class OpenAiLlmService implements LlmService {
   private readonly fetchImpl: typeof fetch
   private readonly retry: ResolvedRetryOptions
   private readonly signal: AbortSignal | undefined
+  private readonly artifacts: ArtifactService | undefined
+  private readonly vision: (provider: string, model: string) => boolean
   /**
    * Monotonic across every call this service makes, so a synthetic id can
    * never collide with one handed out for an earlier request (or turn).
@@ -123,6 +146,11 @@ export class OpenAiLlmService implements LlmService {
     this.fetchImpl = options.fetch ?? globalThis.fetch
     this.retry = resolveRetryOptions(options.retry)
     this.signal = options.signal
+    this.artifacts = options.artifacts
+    // A service built by hand still refuses a text-only model: the default is
+    // the built-in table with no environment, which is the conservative answer.
+    this.vision =
+      options.isVisionModel ?? ((provider, model) => isVisionModel(provider, model, {}))
   }
 
   /**
@@ -184,7 +212,11 @@ export class OpenAiLlmService implements LlmService {
     onDelta?: (delta: ChatDelta) => void,
   ): Promise<ChatResult> {
     const stream = request.model.params?.['stream'] !== false
-    let response = await this.send(JSON.stringify(buildBody(request, stream, true)))
+    // One resolution of the messages for both attempts: reading each image's
+    // bytes twice on a retry would cost the picture a second time, and the two
+    // bodies differ only in `stream_options`.
+    const messages = await this.wireMessages(request)
+    let response = await this.send(JSON.stringify(buildBody(request, stream, true, messages)))
 
     // Compatible servers predate `stream_options` and reject the unknown field
     // outright. Retry once without it rather than fail a turn that would work;
@@ -192,7 +224,7 @@ export class OpenAiLlmService implements LlmService {
     // answer still surfaces as itself.
     if (stream && (response.status === 400 || response.status === 422)) {
       await discardBody(response)
-      response = await this.send(JSON.stringify(buildBody(request, stream, false)))
+      response = await this.send(JSON.stringify(buildBody(request, stream, false, messages)))
     }
 
     if (!response.ok) {
@@ -253,6 +285,158 @@ export class OpenAiLlmService implements LlmService {
   private nextSyntheticCall(): number {
     this.syntheticCalls += 1
     return this.syntheticCalls
+  }
+
+  /**
+   * The request's messages as this protocol can carry them.
+   *
+   * Four rules, in the order they matter:
+   *
+   * 1. A model that is not declared vision-capable is refused **here**, before
+   *    a single byte is read from the store and before `fetch`. Sending and
+   *    hoping is the silent drop this whole path exists to prevent.
+   * 2. A `tool` message cannot carry an image: no OpenAI-compatible server
+   *    accepts `image_url` on the `tool` role, and a transcript that does would
+   *    be rejected on every later replay. Its parts are lifted into one
+   *    following `user` message instead.
+   * 3. That user message is inserted once per **run** of consecutive `tool`
+   *    messages, never between two of them — providers require the tool
+   *    messages of one assistant turn back to back, and a strict server rejects
+   *    a `user` message wedged into that run.
+   * 4. A `system` or `assistant` message carrying parts is refused: a provider
+   *    never returns an image and a system prompt has no bytes, so such a
+   *    transcript is a caller's bug and not something to send.
+   */
+  private async wireMessages(request: ChatRequest): Promise<WireRequestMessage[]> {
+    const images = request.messages.reduce((total, message) => total + (message.parts?.length ?? 0), 0)
+    if (images > 0 && !this.vision(request.model.provider, request.model.model)) {
+      throw new Error(visionRefusal(request.model.provider, request.model.model, images))
+    }
+
+    const names = toolNamesById(request.messages)
+    const wire: WireRequestMessage[] = []
+    // Calls of the run being accumulated: their ids in order, and the parts
+    // each contributed, so the flush can name the calls and the rows in the
+    // order the model produced them.
+    let run: LiftedCall[] = []
+
+    for (const message of request.messages) {
+      const parts = message.parts ?? []
+      if (message.role === 'tool') {
+        const callId = message.toolCallId ?? ''
+        const call = run.find((entry) => entry.callId === callId)
+        if (call === undefined) run.push({ callId, parts: [...parts] })
+        else call.parts.push(...parts)
+        const entry: WireRequestMessage = { role: 'tool', content: message.content }
+        if (message.toolCallId !== undefined) entry.tool_call_id = message.toolCallId
+        wire.push(entry)
+        continue
+      }
+
+      if (run.length > 0) {
+        const lifted = await this.liftedMessage(run, names)
+        if (lifted !== undefined) wire.push(lifted)
+        run = []
+      }
+
+      if (parts.length > 0 && (message.role === 'system' || message.role === 'assistant')) {
+        throw new Error(
+          `openai-compatible request: ${article(message.role)} message cannot carry images (index ${String(wire.length)})`,
+        )
+      }
+
+      if (message.role === 'user') {
+        wire.push(await this.userMessage(message, parts))
+        continue
+      }
+
+      const entry: WireRequestMessage = { role: message.role, content: message.content }
+      if (
+        message.role === 'assistant' &&
+        message.toolCalls !== undefined &&
+        message.toolCalls.length > 0
+      ) {
+        entry.tool_calls = message.toolCalls.map((call) => ({
+          id: call.id,
+          type: 'function',
+          function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+        }))
+      }
+      wire.push(entry)
+    }
+
+    if (run.length > 0) {
+      const lifted = await this.liftedMessage(run, names)
+      if (lifted !== undefined) wire.push(lifted)
+    }
+    return wire
+  }
+
+  /** A `user` message: text first when there is any, then one image per part. */
+  private async userMessage(
+    message: ChatMessage,
+    parts: readonly MessagePart[],
+  ): Promise<WireRequestMessage> {
+    if (parts.length === 0) return { role: 'user', content: message.content }
+    const content: WireContentPart[] = []
+    if (message.content !== '') content.push({ type: 'text', text: message.content })
+    for (const part of parts) {
+      if (part.kind !== 'image') continue
+      content.push({ type: 'image_url', image_url: { url: await this.dataUrl(part) } })
+    }
+    return { role: 'user', content }
+  }
+
+  /**
+   * The one `user` message that carries a run of tool-result images.
+   *
+   * The sentence is a function of the call ids, the tool names the transcript
+   * itself declares and each part's own numbers, so a replayed transcript
+   * produces byte-identical text (and the same `llmRequestHash`).
+   */
+  private async liftedMessage(
+    run: readonly LiftedCall[],
+    names: ReadonlyMap<string, string>,
+  ): Promise<WireRequestMessage | undefined> {
+    const rows: string[] = []
+    const content: WireContentPart[] = []
+    for (const call of run) {
+      for (const part of call.parts) {
+        if (part.kind !== 'image') continue
+        rows.push(imageRow(part))
+        content.push({ type: 'image_url', image_url: { url: await this.dataUrl(part) } })
+      }
+    }
+    // A run of text-only tool results is the common case and must not grow a
+    // message: nothing to lift, nothing inserted.
+    if (rows.length === 0) return undefined
+    const ids = run.map((call) => call.callId).join(', ')
+    const subject =
+      run.length === 1
+        ? `${names.get(run[0]?.callId ?? '') ?? 'a tool call'} (${ids})`
+        : `${String(run.length)} tool calls (${ids})`
+    content.unshift({ type: 'text', text: `Image returned by ${subject}: ${rows.join('; ')}` })
+    return { role: 'user', content }
+  }
+
+  /**
+   * `data:` URL for one part, read from the run's artifact store.
+   *
+   * A digest the store cannot resolve is a hard failure, never an empty image:
+   * a session reopened after its blobs were pruned has to say so, and the
+   * console line tells the person what to do about it.
+   */
+  private async dataUrl(part: ImagePart): Promise<string> {
+    let bytes: Uint8Array
+    try {
+      if (this.artifacts === undefined) throw new Error('no artifact store')
+      bytes = await this.artifacts.get(part.digest)
+    } catch {
+      throw new Error(
+        `image ${part.digest} is not in this run's artifact store; re-attach it with /image add`,
+      )
+    }
+    return `data:${part.mime};base64,${Buffer.from(bytes).toString('base64')}`
   }
 
   /**
@@ -408,11 +592,12 @@ function buildBody(
   request: ChatRequest,
   stream: boolean,
   includeUsage: boolean,
+  messages: WireRequestMessage[],
 ): ChatRequestBody {
   const params = request.model.params ?? {}
   const body: ChatRequestBody = {
     model: request.model.model,
-    messages: request.messages.map(toWireMessage),
+    messages,
     stream,
   }
   if (stream && includeUsage) body.stream_options = { include_usage: true }
@@ -428,22 +613,45 @@ function buildBody(
   return body
 }
 
-function toWireMessage(message: ChatMessage): WireRequestMessage {
-  if (message.role === 'tool') {
-    const wire: WireRequestMessage = { role: 'tool', content: message.content }
-    if (message.toolCallId !== undefined) wire.tool_call_id = message.toolCallId
-    return wire
-  }
+/** `a system`, `an assistant`: the role is data, but the sentence still reads. */
+function article(role: string): string {
+  return /^[aeiou]/i.test(role) ? `an ${role}` : `a ${role}`
+}
 
-  const wire: WireRequestMessage = { role: message.role, content: message.content }
-  if (message.role === 'assistant' && message.toolCalls !== undefined && message.toolCalls.length > 0) {
-    wire.tool_calls = message.toolCalls.map((call) => ({
-      id: call.id,
-      type: 'function',
-      function: { name: call.name, arguments: JSON.stringify(call.arguments) },
-    }))
+/** One assistant turn's tool call that contributed images to the lift. */
+interface LiftedCall {
+  callId: string
+  parts: MessagePart[]
+}
+
+/**
+ * `toolCallId` → tool name, from the assistant messages the transcript itself
+ * carries.
+ *
+ * The lift has to name the tool a picture came from, and a `tool` message holds
+ * only the call id. Reading the id back through the assistant message that
+ * issued it keeps the sentence a function of the transcript rather than of a
+ * content string that a tool is free to shape.
+ */
+function toolNamesById(messages: readonly ChatMessage[]): Map<string, string> {
+  const names = new Map<string, string>()
+  for (const message of messages) {
+    for (const call of message.toolCalls ?? []) names.set(call.id, call.name)
   }
-  return wire
+  return names
+}
+
+/**
+ * The one row every surface prints for an image.
+ *
+ * Built from the part alone, so a transcript replayed tomorrow renders the same
+ * string it rendered today, and so a lifted tool result carries the same
+ * numbers the console row does. It duplicates `z1-tools`' row on purpose: the
+ * wire must not depend on what a tool chose to print.
+ */
+function imageRow(part: ImagePart): string {
+  const name = part.name === undefined || part.name === '' ? 'unnamed' : part.name
+  return `image · ${name} · ${part.mime} · ${String(part.width)}×${String(part.height)} · ${formatSize(part.bytes)}`
 }
 
 function toWireTool(tool: ToolSchema): WireToolDefinition {

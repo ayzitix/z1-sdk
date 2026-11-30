@@ -15,7 +15,8 @@ import {
   retryOptionsFromEnv,
   type OpenAiProviderOptions,
 } from '@z1/provider-openai'
-import type { LlmService } from '@z1/runtime'
+import { isVisionModel } from '@z1/node'
+import type { ArtifactService, LlmService } from '@z1/runtime'
 
 /** Wire protocol a provider speaks. Only OpenAI completions exist today. */
 export type ProviderProtocol = 'openai-completions'
@@ -42,6 +43,13 @@ export interface ProviderRegistryOptions {
   env?: ProviderEnv
   /** Deterministic service returned for the `mock` provider id. */
   mock?: LlmService
+  /**
+   * Where an image part's bytes live. Forwarded to every adapter this registry
+   * builds, so a vision request can turn a digest into an inline data URL. Absent
+   * means such a request fails with the store's own refusal instead of sending
+   * an empty image.
+   */
+  artifacts?: ArtifactService
 }
 
 /** Reserved id that always resolves to {@link ProviderRegistryOptions.mock}. */
@@ -101,11 +109,13 @@ export class ProviderRegistry {
   readonly #configs: ProviderConfig[]
   readonly #env: ProviderEnv
   readonly #mock: LlmService | undefined
+  readonly #artifacts: ArtifactService | undefined
 
   constructor(options: ProviderRegistryOptions) {
     this.#configs = (options.providers ?? DEFAULT_PROVIDERS).map(cloneConfig)
     this.#env = options.env ?? {}
     this.#mock = options.mock
+    this.#artifacts = options.artifacts
   }
 
   configs(): readonly ProviderConfig[] {
@@ -169,8 +179,13 @@ export class ProviderRegistry {
       baseURL: resolveBaseUrl(config, this.#env),
       apiKey,
       retry: retryOptionsFromEnv(this.#env),
+      // The registry owns the environment, so it owns the vision answer: one
+      // call site for `Z1_VISION_MODELS`, and an adapter that cannot read a
+      // variable it has no business knowing about.
+      isVisionModel: (provider, model) => isVisionModel(provider, model, this.#env),
     }
     if (config.headers !== undefined) options.headers = config.headers
+    if (this.#artifacts !== undefined) options.artifacts = this.#artifacts
 
     const created = createOpenAiLlmService(options)
     services.set(id, created)

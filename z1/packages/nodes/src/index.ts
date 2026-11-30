@@ -18,6 +18,7 @@ import {
 } from './core.ts'
 import { flowIf, flowLoop, flowMap, flowNodes } from './flow.ts'
 import { graphNodes, graphSubgraph } from './graph.ts'
+import { imageNodes, imageParts } from './image.ts'
 import { llmChat, llmModel, llmNodes } from './llm.ts'
 import { memoryContext, memoryNodes } from './memory.ts'
 import { promptContext, promptNodes, promptSection, promptStack, promptText } from './prompt.ts'
@@ -35,6 +36,7 @@ export const builtinNodes: readonly NodeDefinition[] = [
   ...contextNodes,
   ...flowNodes,
   ...graphNodes,
+  ...imageNodes,
   ...llmNodes,
   ...memoryNodes,
   ...promptNodes,
@@ -75,6 +77,8 @@ export {
   flowMap,
   graphNodes,
   graphSubgraph,
+  imageNodes,
+  imageParts,
   llmNodes,
   llmChat,
   llmModel,

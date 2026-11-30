@@ -159,6 +159,44 @@ describe('z1.ctx.budget', () => {
     const estimate = estimateMessages([{ role: 'user', content: '漢'.repeat(4000) }] as never, 4)
     expect(estimate).toBeGreaterThan(3_500)
   })
+
+  test('a 1440x900 image costs its pixels, not the JSON of its digest', () => {
+    // The part is ~140 characters of JSON (35 tokens by the character rule) for
+    // a picture a provider charges up to 1600 for. Reporting the smaller number
+    // is what makes a window silently overflow, so the two are compared.
+    const text = { role: 'user', content: 'why is this red?' }
+    const image = {
+      ...text,
+      parts: [
+        {
+          kind: 'image',
+          mime: 'image/png',
+          digest: 'a'.repeat(64),
+          bytes: 319_488,
+          width: 1440,
+          height: 900,
+          name: 'shot.png',
+        },
+      ],
+    }
+    const without = estimateMessages([text] as never, 4)
+    const withImage = estimateMessages([image] as never, 4)
+    expect(withImage - without).toBe(1600)
+  })
+
+  test('two images in one message cost twice the ceiling', () => {
+    const part = {
+      kind: 'image',
+      mime: 'image/png',
+      digest: 'a'.repeat(64),
+      bytes: 4096,
+      width: 1440,
+      height: 900,
+    }
+    const one = estimateMessages([{ role: 'user', content: '', parts: [part] }] as never, 4)
+    const two = estimateMessages([{ role: 'user', content: '', parts: [part, part] }] as never, 4)
+    expect(two - one).toBe(1600)
+  })
 })
 
 describe('z1.ctx.compact', () => {
