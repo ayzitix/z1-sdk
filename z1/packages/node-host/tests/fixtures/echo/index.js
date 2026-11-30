@@ -122,11 +122,11 @@ export const nodes = [
     inputs: [],
     outputs: [{ kind: 'data', id: 'value', schema: { type: 'string' } }],
     async execute(ctx) {
-      const task = await ctx.process.start({
+      const task = await ctx.process.background.start({
         command: process.execPath,
         args: ['-e', "console.log('task-output')"],
       })
-      let snapshot = await ctx.process.poll({ id: task.id })
+      let snapshot = await ctx.process.background.output({ id: task.id })
       const deadline = Date.now() + 5000
       // A poll returns only the bytes after the cursor, so accumulate: the line
       // can arrive on a poll whose status is still `running`, leaving the later
@@ -134,10 +134,10 @@ export const nodes = [
       let text = snapshot.output
       while (snapshot.status === 'running' && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 20))
-        snapshot = await ctx.process.poll({ id: task.id, cursor: snapshot.cursor })
+        snapshot = await ctx.process.background.output({ id: task.id, cursor: snapshot.cursor })
         text += snapshot.output
       }
-      const tasks = await ctx.process.list()
+      const tasks = await ctx.process.background.list()
       return { value: `${snapshot.status}|${text.trim()}|${tasks.length}` }
     },
   },

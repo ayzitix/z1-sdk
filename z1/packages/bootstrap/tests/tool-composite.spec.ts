@@ -226,7 +226,7 @@ describe('tool composition in a run', () => {
       const names = (await handle.services.tools.list()).map((tool) => tool.name)
       // The composite's own order, then the always-on `env.keys` the runtime
       // wraps every run's inventory with (`packages/env-keys`).
-      expect(names).toEqual(['read', 'write', 'web.search', 'web.status', 'env.keys'])
+      expect(names).toEqual(['read', 'write', 'web.search', 'web.status', 'lsp.diagnostics', 'env.keys'])
       expect(await handle.services.tools.call('web.search', { q: 'z1' })).toEqual({
         by: 'com.example.web-tools',
         name: 'web.search',
@@ -273,7 +273,7 @@ export const services = {
       // `env.keys` is the decorator the runtime composes over every run's
       // inventory, so the run's service is that instance plus one tool.
       const listed = await handle.services.tools.list()
-      expect(listed.map((tool) => tool.name)).toEqual(['solo', 'env.keys'])
+      expect(listed.map((tool) => tool.name)).toEqual(['solo', 'lsp.diagnostics', 'env.keys'])
       expect(listed[0]).toEqual(schema('solo'))
       expect(await handle.services.tools.call('solo', { a: 1 })).toEqual({
         name: 'solo',
@@ -289,7 +289,10 @@ export const services = {
     const runtime = await makeRuntime(modulesPath)
     const handle = await runtime.beginRun({ approval: { request: async () => 'allowed-once' } })
     try {
-      expect((await handle.services.tools.list()).map((tool) => tool.name)).toEqual(['env.keys'])
+      expect((await handle.services.tools.list()).map((tool) => tool.name)).toEqual([
+        'lsp.diagnostics',
+        'env.keys',
+      ])
       expect(await handle.services.tools.call('anything', { a: 1 })).toEqual({
         ok: true,
         name: 'anything',

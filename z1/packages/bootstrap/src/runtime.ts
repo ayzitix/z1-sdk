@@ -18,6 +18,7 @@ import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createEnvKeysService } from '@z1/env-keys'
+import { createCheckpointStore } from '@z1/checkpoints'
 import { SqliteJournal } from '@z1/journal'
 import { BranchMemory } from '@z1/memory'
 import { ModuleStore, compareVersions, serviceMode } from '@z1/module'
@@ -25,7 +26,10 @@ import type { InstalledModule, ModuleServiceKind } from '@z1/module'
 import { createInstalledToolService, installedToolsEnabled } from '@z1/installed-tools'
 import { createMcpServers, loadMcpConfig } from '@z1/mcp'
 import type { McpServers } from '@z1/mcp'
+import { createHooksService, hookContext, loadHooksConfig } from '@z1/hooks'
+import type { HookContext, HooksService } from '@z1/hooks'
 import type { ApprovalDecision, ApprovalRequest, ModelHandle, NodeRegistry } from '@z1/node'
+import { createLsp } from '@z1/lsp'
 import {
   ModuleRuntime,
   ModuleServiceRuntime,
@@ -33,6 +37,7 @@ import {
   cloneRegistry,
   declarationRegistry,
   installRunProcessExitReaper,
+  reapOrphanedTasks,
   workerEnvironment,
 } from '@z1/node-host'
 import type { ModuleServiceLog, WorkerCapabilityDenial } from '@z1/node-host'
@@ -61,6 +66,7 @@ import {
 import { createToolCreatorService, toolCreatorEnabled } from '@z1/tool-creator'
 
 import { loadCassette } from './cassette.ts'
+import { checkpointsEnabled, withRunCheckpoints } from './checkpoints.ts'
 import type { RuntimeConfig } from './config.ts'
 import { createLocalFsService } from './fs-local.ts'
 import { createAgentTemplateRegistry, createTemplateRegistry } from './templates.ts'
@@ -129,6 +135,14 @@ export interface RunOverrides {
    * `RuntimeConfig.useServiceModules`.
    */
   useServiceModules?: boolean
+  /**
+   * Facts a hook payload carries that a run cannot know by itself: the console
+   * session id, the prompt role, the autonomy mode and the turn index (§B.2).
+   * Filled in by whoever owns the session; a bare run keeps the documented
+   * defaults (`coder`, `auto`, `turn: 0`), which a hook can tell apart from a
+   * real turn.
+   */
+  hookContext?: Partial<HookContext>
   onEvent?: (event: RunEvent) => void
   onLog?: RuntimeServices['onLog']
 }
@@ -171,6 +185,15 @@ export interface Runtime {
    * process. Nothing is spawned until a run first lists or calls a tool.
    */
   readonly mcp: McpServers
+  /**
+   * Lifecycle hooks, from the one `hooks.json` read at `createRuntime`.
+   *
+   * The service is the seam `mcp` already uses: `beginRun` wraps the run's tool
+   * service in it, and the session-scoped events (`SessionStart`,
+   * `UserPromptSubmit`, `Stop`) are fired by whoever owns a session, a prompt
+   * and an answer — the console and the one-shot `z1 "…"`, not `z1 run`.
+   */
+  readonly hooks: HooksService
   beginRun(overrides: RunOverrides): Promise<RunHandle>
   close(): Promise<void>
 }
@@ -298,6 +321,21 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
     process.stderr.write(`${warning}\n`)
   }
 
+  // The hooks file is read here, once, for the same reason: a model that writes
+  // a `hooks.json` mid-session must not get a command executed in it. Unlike the
+  // MCP config it never refuses the runtime — a malformed or untrusted file
+  // contributes nothing and says so in one line, because a hook is a convenience
+  // a person can lose without losing the session.
+  const hooksConfig = loadHooksConfig({ workspace: config.cwd, env: config.env })
+  for (const warning of hooksConfig.warnings) process.stderr.write(`${warning}\n`)
+
+  // A background task's record outlives the process that started it. Anything
+  // still `running` whose `host.pid` is gone was killed with its owner, so the
+  // group is reaped and the record settles as `orphaned` before a worker can
+  // start and read a stale row. Idempotent, and it leaves a record alone when
+  // its owning z1 is alive — a sibling session's task is not ours to kill.
+  await reapOrphanedTasks({ dir: resolve(config.cwd, '.z1', 'bg') })
+
   const journal = new SqliteJournal(config.dbPath)
   let modules: ModuleStore
   try {
@@ -365,10 +403,37 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
     process.stderr.write(`z1: [${level}] ${message}${suffix}\n`)
   }
 
+  // One checkpoint store per Runtime, not per run: the undo history belongs to
+  // the workspace, so a resumed or forked run writes into the same index. It
+  // holds no handle to dispose — every operation opens, locks and closes — and
+  // it never creates the store on its own: a workspace that never mutates a
+  // file never gets a `.z1/checkpoints/`.
+  const checkpointStore = checkpointsEnabled(config.env)
+    ? createCheckpointStore({ workspace: config.cwd, env: config.env, log: serviceLog })
+    : undefined
+
   // One supervisor per process, next to (and independent of) `ModuleRuntime`.
   // Nothing is spawned here: a child starts at the first `list()` or `call()`
   // that needs it.
   const mcp = createMcpServers({ config: mcpConfig, env: config.env, log: serviceLog })
+
+  // One checker per process, beside the MCP supervisor, and nothing is spawned
+  // here either: the first `write`/`edit`/`apply_patch` of a `.ts` file starts
+  // the child, and `close()` stops it. It is deliberately **runtime**-scoped and
+  // not run-scoped — a chat session is many turns, and a 1.45 s cold start on the
+  // first edit of every turn is the cost of the other choice (§D.3). What is
+  // run-scoped is the baseline map inside `toolService`.
+  const lsp = createLsp({ workspace: config.cwd, env: config.env, log: serviceLog })
+
+  // One hook layer per process, beside the MCP supervisor. The log sink is the
+  // raw line rather than `serviceLog`: these lines are the hook layer's own, and
+  // a `z1:` prefix would make a hook failure look like a service choice.
+  const hooks = createHooksService({
+    config: hooksConfig,
+    workspace: config.cwd,
+    env: config.env,
+    log: (line) => process.stderr.write(`${line}\n`),
+  })
 
   // --- approval bridge ----------------------------------------------------
 
@@ -646,6 +711,7 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
       return currentRegistry()
     },
     mcp,
+    hooks,
 
     async beginRun(overrides: RunOverrides): Promise<RunHandle> {
       if (closed) throw new Error('runtime is closed')
@@ -719,6 +785,13 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
         const provided = useServiceModules ? await selectServices(overrides.runId) : {}
         const runTools =
           overrides.tools ?? (provided.tools?.instance as ToolService | undefined) ?? mock.tools
+        // Diagnostics sit at the **bottom** of the chain, directly over the
+        // module's service: they see the bytes the module produced, before any
+        // decorator can rewrite them, and an installed tool, an MCP server or
+        // `tool.create` wraps *outside*, so none of them can bypass the check
+        // (§B.1). A hook that reformats a file runs inside this layer, which is
+        // why the block describes what is actually on disk.
+        const withDiagnostics = lsp.toolService({ inner: runTools })
         // Installed z2q tools answer their own names before anything the run
         // brought, and every other name goes to `runTools` untouched. On by
         // default, like `tool.create`: a tool a person installed by hand is the
@@ -726,12 +799,12 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
         // same instance it had.
         const withInstalledTools = installedToolsEnabled(config.env)
           ? createInstalledToolService({
-              inner: runTools,
+              inner: withDiagnostics,
               workspace: config.cwd,
               protectedRoots: resolveProtectedRoots(config.env),
               log: serviceLog,
             })
-          : runTools
+          : withDiagnostics
         // `env.keys` is composed unconditionally: every run has a workspace, and
         // the point of the tool is that a model cannot be without it — a switch
         // would be a way to forget to set a variable and lose the only thing
@@ -807,22 +880,62 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
                   ),
               })
 
+        // Hooks sit **outermost**, above `tool.create`, the installed tools,
+        // `env.keys` and `@z1/mcp`: a `PreToolUse` deny then costs no approval
+        // prompt and sends no byte to a server, and it is still *inside* the
+        // tool gate, which wraps whatever this run returns — so a hook can
+        // never observe or resurrect a name the run does not advertise (§D.1).
+        //
+        // On by default; `Z1_TOOL_CREATOR=0` turns the creator off, and then the
+        // run's tool service is the very same instance it was. Without a run
+        // model the tool keeps reporting `model_unavailable` instead of calling
+        // a model it cannot name: the creator is a host hook, never a guessed
+        // provider. It sits outside the installed tools, so the creator sees them
+        // in its own inventory and `tool.create` is still the name the model asks
+        // for.
+        const runToolsService = toolCreatorEnabled(config.env)
+          ? createToolCreatorService({
+              inner: withSkills,
+              workspace: config.cwd,
+              log: serviceLog,
+              ...(toolGenerate === undefined ? {} : { generate: toolGenerate }),
+            })
+          : withSkills
+        const withHooks = hooks.toolService({
+          inner: runToolsService,
+          context: hookContext({
+            runId: overrides.runId ?? '',
+            cwd: config.cwd,
+            ...overrides.hookContext,
+          }),
+        })
+        // Checkpoints are the **outermost** link: they must see every name the
+        // model can call — including the ones hooks, MCP and `tool.create`
+        // answer — because a checkpoint taken inside a decorator would miss the
+        // paths that decorator itself mutates. When the store is off or absent
+        // the run's service is the very instance it had.
+        const withCheckpoints =
+          checkpointStore === undefined
+            ? withHooks
+            : withRunCheckpoints(withHooks, {
+                store: checkpointStore,
+                log: serviceLog,
+                facts: {
+                  runId: overrides.runId ?? '',
+                  ...(overrides.hookContext?.sessionId === undefined
+                    ? {}
+                    : { sessionId: overrides.hookContext.sessionId }),
+                  ...(overrides.hookContext?.turn === undefined
+                    ? {}
+                    : { turn: overrides.hookContext.turn }),
+                },
+              })
+
         services = {
           llm: runLlmService,
-          // On by default; `Z1_TOOL_CREATOR=0` turns it off, and then the run's
-          // tool service is the very same instance it was. Without a run model the tool keeps
-          // reporting `model_unavailable` instead of calling a model it cannot
-          // name: the creator is a host hook, never a guessed provider. It sits
-          // outside the installed tools, so the creator sees them in its own
-          // inventory and `tool.create` is still the name the model asks for.
-          tools: toolCreatorEnabled(config.env)
-            ? createToolCreatorService({
-                inner: withSkills,
-                workspace: config.cwd,
-                log: serviceLog,
-                ...(toolGenerate === undefined ? {} : { generate: toolGenerate }),
-              })
-            : withSkills,
+          // Hooks never add, remove or rewrite a schema: with no hooks
+          // configured this is the very instance the run had before.
+          tools: withCheckpoints,
           fs: overrides.fs ?? (provided.fs?.instance as FsService | undefined) ?? fs,
           artifacts: runArtifacts,
           approval: overrides.approval,
@@ -861,9 +974,18 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
         )
         hostRegistry.clear()
         providedHostServices = undefined
+        // Every hook child still in flight: abort signals the group, the grace
+        // SIGKILLs it, and the asynchronous hooks settle or are gone. Before the
+        // MCP sweep, so a hook cannot observe a half-closed supervisor.
+        await hooks.dispose()
         // Every MCP child: SIGTERM, grace, SIGKILL; every pending request
         // rejected with `E_SHUTDOWN`; every timer cleared. Idempotent.
         await mcp.dispose()
+        // The checker child: `{op:'dispose'}`, 200 ms, SIGTERM, 1 s, SIGKILL, and
+        // untracked from the host registry either way (§D.3). This is the only
+        // thing that stops it — a run's `dispose()` must not, or a chat session
+        // would pay a cold start on the first edit of every turn.
+        await lsp.dispose()
         journal.close()
       })()
       return await closing

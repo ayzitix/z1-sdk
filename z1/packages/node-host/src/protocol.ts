@@ -110,6 +110,14 @@ export interface ProcessRunResult {
   /** Output in the order it was written, one entry per contiguous stream run. */
   segments: ProcessRunOutputSegment[]
   durationMs: number
+  /**
+   * True when the caller's `signal` aborted and the group was signalled.
+   *
+   * Present only when it happened, so every existing result keeps its exact
+   * shape. A cancelled run is not a failure and not a timeout: nobody decided
+   * anything, the turn was interrupted.
+   */
+  cancelled?: boolean
 }
 
 /**
@@ -117,26 +125,36 @@ export interface ProcessRunResult {
  *
  * `stopping` means a signal was sent, not that the process is dead. `exited`
  * and `killed` are only published once the child's stdout and stderr are
- * drained, so a poller that stops on them has the complete output.
+ * drained, so a poller that stops on them has the complete output. `orphaned`
+ * is terminal and only the crash sweep writes it: the z1 that owned the task
+ * died without an exit hook, so the group was killed and nobody can ever know
+ * its real exit status.
  */
-export type BackgroundTaskStatus = 'running' | 'stopping' | 'exited' | 'killed'
+export type BackgroundTaskStatus = 'running' | 'stopping' | 'exited' | 'killed' | 'orphaned'
 
-/** `process.start`: a child the host keeps running across capability calls. */
+/** `background.start`: a child the host keeps running across capability calls. */
 export interface BackgroundTaskStartRequest {
   command: string
   args?: string[]
-  /** Must be inside the granted `fs.read` patterns; defaults to the module dir. */
+  /** Must be inside the granted `fs.read` patterns; defaults to the workspace. */
   cwd?: string
-  /** Merged on top of the inherited allowlist (PATH, HOME, LANG, LC_*, TMPDIR, TZ, *_PROXY). */
+  /** Merged on top of the inherited allowlist (PATH, HOME, LANG, LC_*, TMPDIR, TMP, TEMP, TZ, *_PROXY). */
   env?: Record<string, string>
 }
 
-/** `process.poll`: the head of the output at `cursor`. */
-export interface BackgroundTaskPollRequest {
+/**
+ * `background.output`: the head of the output at `cursor`.
+ *
+ * `cursor` and `limit` are **bytes** of `out.log`, absolute over the whole
+ * stream — never characters, never file-relative. A character cursor cannot be
+ * mapped to a file offset without decoding from the beginning, so every read of
+ * a 4 MiB log would decode 4 MiB to serve 64 KiB.
+ */
+export interface BackgroundTaskReadRequest {
   id: string
-  /** Character offset returned by a previous call; defaults to 0. */
+  /** Absolute byte cursor returned by a previous call; defaults to 0. */
   cursor?: number
-  /** Cap on the characters returned, keeping the head of the range. */
+  /** Cap on the bytes returned, keeping the head of the range. */
   limit?: number
 }
 
@@ -150,28 +168,34 @@ export interface BackgroundTaskSnapshot {
   status: BackgroundTaskStatus
   exitCode: number | null
   signal: string | null
-  /** Last signal sent by `process.kill`; null when never killed. */
+  /** Last signal this host sent; null when never killed. */
   killSignal: string | null
   startedAt: number
   endedAt: number | null
-  /** Next cursor: advanced only over characters actually returned. */
+  /** Next cursor: the absolute byte offset after the bytes returned. */
   cursor: number
-  /** Total characters ever written. */
+  /** Total bytes ever written (the absolute end of the stream). */
   size: number
-  /**
-   * True while unread characters remain after `cursor`.
-   *
-   * A `process.kill` snapshot reports the cursor the caller was at (0, since
-   * the request carries none) rather than the end of the output it returns, and
-   * sets `more` whenever that output is non-empty, so nothing written before
-   * the task died is skipped.
-   */
+  /** True while unread bytes remain after `cursor`. */
   more: boolean
-  /** Characters lost from the head of the output by the ring buffer. */
-  droppedChars: number
+  /** Bytes lost from the head of the stream by a compaction. */
+  droppedBytes: number
+  /** Text of `output.slice` decoded from `cursor`, never cut mid-character. */
   output: string
-  /** True when the requested cursor predates the retained buffer. */
+  /** True when the requested cursor predates the retained window. */
   truncated: boolean
+  /** True once a compaction has thrown the earliest bytes away. */
+  capped: boolean
+  /** Where the stream lives; the console reads the same file. */
+  logPath: string
+  /** How far `background.output` has read, in bytes; the notice's unread count. */
+  readCursor: number
+  /**
+   * Bytes the record claims but `out.log` no longer holds: a crash between an
+   * append and the record write, or a hand-deleted log. Absent when zero, so a
+   * healthy task's snapshot keeps its exact shape.
+   */
+  missingBytes?: number
 }
 
 export type WorkerToHost =
@@ -220,6 +244,13 @@ export type HostToWorker =
       t: 'service-call'
       id: number
       serviceId: string
+      /**
+       * The method name, dispatched generically: `call`, `list`, `mutations`
+       * (a tool's declared paths, `[name, args]` → `ToolMutation[]`) and every
+       * other member a module exposes. Adding one is a module capability
+       * change, not a protocol change — which is why a checkpoint costs no new
+       * message type.
+       */
       method: string
       args: unknown
       /** Run-scoped identity for approvals and cancellation. */

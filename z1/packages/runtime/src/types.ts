@@ -31,9 +31,35 @@ export interface LlmService {
   get?(request: ProviderGetRequest, signal?: AbortSignal): Promise<ProviderGetResponse>
 }
 
+/**
+ * One path a mutating tool call is about to change, declared **before** it runs.
+ *
+ * A tool knows which files it will touch; the host does not, and guessing from
+ * arguments is how a checkpoint ends up holding the wrong bytes. The declaration
+ * is what lets a checkpoint be taken before dispatch instead of "around the
+ * write" — every mutation in `z1-tools` is already a temp file plus a rename, so
+ * there is no in-place moment to intercept.
+ */
+export interface ToolMutation {
+  /** Workspace-relative or absolute; the host contains it before anything is read. */
+  path: string
+  op: 'write' | 'mkdir' | 'remove' | 'move' | 'opaque'
+  /** Required for `op: 'move'`. */
+  to?: string
+}
+
 export interface ToolService {
   call(name: string, args: Json): Promise<Json>
   list(): Promise<readonly ToolSchema[]>
+  /**
+   * Which paths this call will change. **Pure**: decided from the arguments
+   * alone, with no I/O, so a caller may cache an answer per name and arguments.
+   *
+   * Optional, and additive: a service without it behaves exactly as it did
+   * before, and a name it cannot answer for is simply not checkpointed — that
+   * is the difference between "not recorded" and "recorded wrongly".
+   */
+  mutations?(name: string, args: Json): Promise<readonly ToolMutation[]>
 }
 
 export interface FsService {

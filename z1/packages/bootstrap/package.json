@@ -18,9 +18,12 @@
   ],
   "dependencies": {
     "@z1/agent": "workspace:*",
+    "@z1/checkpoints": "workspace:*",
     "@z1/env-keys": "workspace:*",
+    "@z1/hooks": "workspace:*",
     "@z1/installed-tools": "workspace:*",
     "@z1/journal": "workspace:*",
+    "@z1/lsp": "workspace:*",
     "@z1/mcp": "workspace:*",
     "@z1/memory": "workspace:*",
     "@z1/module": "workspace:*",

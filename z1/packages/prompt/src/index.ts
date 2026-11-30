@@ -7,6 +7,17 @@ import type { PromptSection, PromptVars, StackOptions, StackResult } from './typ
  * Bumped whenever the default text or the stack semantics change, so a stored
  * prompt hash can be tied to the version that produced it.
  *
+ * 13: `core.editing` gains a conditional bullet about the `diagnostics:` lines a
+ * tool result may now end with. It is `whenExposed`, like the `plan.write`
+ * bullet, so a run that cannot see `lsp.diagnostics` reads exactly what it read
+ * under 12.
+ *
+ * 12: `core.editing` gains one true sentence about checkpoints: every `write`,
+ * `edit`, `apply_patch`, `mkdir` and `move` is checkpointed and the user undoes
+ * the last one with `z1 rewind`, while `shell` effects are not. It says neither
+ * that the model can rewind (it cannot) nor how many checkpoints are kept (a
+ * number that a retention sweep would make false).
+ *
  * 11: `core.plan` names a tool only in a bullet that is conditional on that tool
  * being exposed (`whenExposed`), so a planner run is not ordered to call
  * `task.update`; and `core.plan` and `core.loop`'s step 3 now quote one shared
@@ -36,7 +47,7 @@ import type { PromptSection, PromptVars, StackOptions, StackResult } from './typ
  * step. A run suspended under 5 resumes into a different system prompt, which
  * is what the version exists to make visible.
  */
-export const PROMPT_VERSION = '11'
+export const PROMPT_VERSION = '13'
 
 export interface BuildPromptOptions {
   /** Role delta appended after the core. Defaults to `coder`. */

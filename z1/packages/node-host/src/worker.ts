@@ -26,7 +26,7 @@ import type {
   FsListResult,
   FsStatResult,
   HostToWorker,
-  BackgroundTaskPollRequest,
+  BackgroundTaskReadRequest,
   BackgroundTaskSnapshot,
   BackgroundTaskStartRequest,
   ProcessRunRequest,
@@ -94,15 +94,22 @@ interface ModuleContext {
 }
 
 /**
- * `process.run` blocks; `start`/`poll`/`kill`/`list` manage a child the host
- * keeps. The methods share one grant (`process.spawn`) because a long-running
- * task is the same authority as a one-shot command.
+ * `process.run` blocks; `background.*` manages a child the host keeps. They
+ * share one grant (`process.spawn`) because a long-running task is the same
+ * authority as a one-shot command — with strictly less reach: no stdin, no
+ * shell, no timeout, no synchronous output.
  */
 interface ProcessApi {
   run(request: ProcessRunRequest): Promise<ProcessRunResult>
+  background: BackgroundApi
+}
+
+/** The four RPCs behind a task that outlives the call that started it. */
+interface BackgroundApi {
   start(request: BackgroundTaskStartRequest): Promise<BackgroundTaskSnapshot>
-  poll(request: BackgroundTaskPollRequest): Promise<BackgroundTaskSnapshot>
-  kill(request: { id: string; signal?: string }): Promise<BackgroundTaskSnapshot>
+  /** Bytes at `cursor`, absolute over the whole stream; never character offsets. */
+  output(request: BackgroundTaskReadRequest): Promise<BackgroundTaskSnapshot>
+  stop(request: { id: string; signal?: string }): Promise<BackgroundTaskSnapshot>
   list(): Promise<readonly BackgroundTaskSnapshot[]>
 }
 
@@ -491,13 +498,15 @@ function serviceContext(
     process: {
       run: (runRequest) =>
         invoke('process.run', runRequest) as Promise<ProcessRunResult>,
-      start: (startRequest) =>
-        invoke('process.start', startRequest) as Promise<BackgroundTaskSnapshot>,
-      poll: (pollRequest) =>
-        invoke('process.poll', pollRequest) as Promise<BackgroundTaskSnapshot>,
-      kill: (killRequest) =>
-        invoke('process.kill', killRequest) as Promise<BackgroundTaskSnapshot>,
-      list: () => invoke('process.list', null) as Promise<readonly BackgroundTaskSnapshot[]>,
+      background: {
+        start: (startRequest) =>
+          invoke('background.start', startRequest) as Promise<BackgroundTaskSnapshot>,
+        output: (readRequest) =>
+          invoke('background.output', readRequest) as Promise<BackgroundTaskSnapshot>,
+        stop: (stopRequest) =>
+          invoke('background.stop', stopRequest) as Promise<BackgroundTaskSnapshot>,
+        list: () => invoke('background.list', null) as Promise<readonly BackgroundTaskSnapshot[]>,
+      },
     },
     net: {
       request: (netRequest) => invoke('net.request', netRequest) as Promise<NetResponse>,
@@ -653,13 +662,15 @@ function createContext(
     process: {
       run: (runRequest) =>
         invoke('process.run', runRequest) as Promise<ProcessRunResult>,
-      start: (startRequest) =>
-        invoke('process.start', startRequest) as Promise<BackgroundTaskSnapshot>,
-      poll: (pollRequest) =>
-        invoke('process.poll', pollRequest) as Promise<BackgroundTaskSnapshot>,
-      kill: (killRequest) =>
-        invoke('process.kill', killRequest) as Promise<BackgroundTaskSnapshot>,
-      list: () => invoke('process.list', null) as Promise<readonly BackgroundTaskSnapshot[]>,
+      background: {
+        start: (startRequest) =>
+          invoke('background.start', startRequest) as Promise<BackgroundTaskSnapshot>,
+        output: (readRequest) =>
+          invoke('background.output', readRequest) as Promise<BackgroundTaskSnapshot>,
+        stop: (stopRequest) =>
+          invoke('background.stop', stopRequest) as Promise<BackgroundTaskSnapshot>,
+        list: () => invoke('background.list', null) as Promise<readonly BackgroundTaskSnapshot[]>,
+      },
     },
     net: {
       request: (netRequest) => invoke('net.request', netRequest) as Promise<NetResponse>,

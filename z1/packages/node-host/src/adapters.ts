@@ -26,7 +26,7 @@ import type {
   ToolCall,
   ToolSchema,
 } from '@z1/node'
-import type { ArtifactService, FsService, LlmService, ToolService } from '@z1/runtime'
+import type { ArtifactService, FsService, LlmService, ToolMutation, ToolService } from '@z1/runtime'
 import type { ModuleWorker } from './host.ts'
 
 const ROLES: readonly ChatMessage['role'][] = ['system', 'user', 'assistant', 'tool']
@@ -213,6 +213,36 @@ function parseToolSchemas(raw: unknown, serviceId: string): ToolSchema[] {
   )
 }
 
+/**
+ * Validate a module's declared mutations before the host acts on them.
+ *
+ * The reply is untrusted in the way every worker reply is: a path that is not a
+ * string, or an `op` outside the grammar, would otherwise reach the checkpoint
+ * store and be resolved as a file to copy. `op: 'opaque'` carries no path, which
+ * is the whole point of it.
+ */
+function parseToolMutations(raw: unknown, serviceId: string): ToolMutation[] {
+  if (!Array.isArray(raw)) {
+    invalid(serviceId, 'tool mutations', `must be an array, got ${describe(raw)}`)
+  }
+  const list: unknown[] = raw
+  return list.map((entry, index) => {
+    const where = `tool mutations[${String(index)}]`
+    if (!isRecord(entry)) invalid(serviceId, where, `must be an object, got ${describe(entry)}`)
+    const op = entry['op']
+    if (op !== 'write' && op !== 'mkdir' && op !== 'remove' && op !== 'move' && op !== 'opaque') {
+      invalid(serviceId, where, '"op" must be write, mkdir, remove, move or opaque')
+    }
+    const mutation: ToolMutation = { path: readString(entry, 'path', serviceId, where), op }
+    const to = optionalString(entry, 'to', serviceId, where)
+    if (to !== undefined) mutation.to = to
+    if (op === 'move' && mutation.to === undefined) {
+      invalid(serviceId, where, '"to" is required for op "move"')
+    }
+    return mutation
+  })
+}
+
 function parseMemoryEnvelope(raw: unknown, serviceId: string): MemoryEnvelope {
   if (!isRecord(raw)) invalid(serviceId, 'memory envelope', `must be an object, got ${describe(raw)}`)
   const text = readString(raw, 'text', serviceId, 'memory envelope')
@@ -327,6 +357,17 @@ export function workerToolService(
     async list(): Promise<readonly ToolSchema[]> {
       return parseToolSchemas(
         await worker.serviceCall(serviceId, 'list', [], callOptions(runId)),
+        serviceId,
+      )
+    },
+    /**
+     * `tools.mutations`, the method the checkpoint decorator asks for before it
+     * dispatches a call. No protocol message is added: `service-call` already
+     * carries a method name, so a module answers it like `call` or `list`.
+     */
+    async mutations(name: string, args: Json): Promise<readonly ToolMutation[]> {
+      return parseToolMutations(
+        await worker.serviceCall(serviceId, 'mutations', [name, args], callOptions(runId)),
         serviceId,
       )
     },

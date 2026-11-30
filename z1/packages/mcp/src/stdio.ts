@@ -28,7 +28,13 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { StringDecoder } from 'node:string_decoder'
 
-import { baseProcessEnv, signalProcessGroup, trackHostChild, untrackHostChild } from '@z1/node-host'
+import {
+  WINDOWS_CHILD_ENV,
+  baseProcessEnv,
+  signalProcessGroup,
+  trackHostChild,
+  untrackHostChild,
+} from '@z1/node-host'
 
 import { interpolateEnv, type McpServerSpec } from './config.ts'
 import { McpError } from './errors.ts'
@@ -48,25 +54,11 @@ const POST_KILL_SETTLE_MS = 500
  * Names a Windows child cannot reliably start without, copied on top of
  * `baseProcessEnv()`.
  *
- * `SystemRoot` and `PATHEXT` are what `cmd`, `npm` shims and a bare `node`
- * lookup actually need; the rest are paths and counts every process of this user
- * already has, so none of them is a secret. The list deliberately does **not**
- * widen `baseProcessEnv`, whose threat model is module code the host runs, not a
- * server the user wrote down and configured.
+ * Kept as this package's name so item 3's call sites and tests are untouched;
+ * `@z1/node-host` owns the list now (`WINDOWS_CHILD_ENV`), because a hook child
+ * needs exactly the same names and two copies is how one of them goes stale.
  */
-export const MCP_WINDOWS_ENV: readonly string[] = [
-  'SystemRoot',
-  'windir',
-  'ComSpec',
-  'PATHEXT',
-  'APPDATA',
-  'LOCALAPPDATA',
-  'USERPROFILE',
-  'ProgramFiles',
-  'ProgramData',
-  'NUMBER_OF_PROCESSORS',
-  'PROCESSOR_ARCHITECTURE',
-]
+export const MCP_WINDOWS_ENV: readonly string[] = WINDOWS_CHILD_ENV
 
 /**
  * The environment one server gets.
@@ -124,7 +116,7 @@ function lookupEnv(
 /**
  * A character-bounded ring of a child's stderr.
  *
- * Same rules as `process-tasks.ts`: the tail is kept, `dropped` counts the
+ * Same rules as `background.ts`: the tail is kept, `dropped` counts the
  * characters that fell off the front, decoding goes through a `StringDecoder` so
  * a split character is not mangled, a lone low surrogate at the cut point is
  * trimmed rather than shown as half a character, and a chunk that is not UTF-8

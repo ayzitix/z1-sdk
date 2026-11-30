@@ -76,6 +76,9 @@
       "@z1/mcp": [
         "./packages/mcp/src/index.ts"
       ],
+      "@z1/hooks": [
+        "./packages/hooks/src/index.ts"
+      ],
       "@z1/skills": [
         "./packages/skills/src/index.ts"
       ],
@@ -93,6 +96,12 @@
       ],
       "@z1/tool-creator": [
         "./packages/tool-creator/src/index.ts"
+      ],
+      "@z1/checkpoints": [
+        "./packages/checkpoints/src/index.ts"
+      ],
+      "@z1/lsp": [
+        "./packages/lsp/src/index.ts"
       ],
       "@z1/cli": [
         "./apps/cli/src/index.ts"

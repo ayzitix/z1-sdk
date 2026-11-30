@@ -217,8 +217,8 @@ describe('core.skills', () => {
     expect(DEFAULT_SECTIONS.some((entry) => entry.id === SKILLS_SECTION_ID)).toBe(false)
   })
 
-  test('PROMPT_VERSION is 11 and the default prompt is unchanged by the new section', () => {
-    expect(PROMPT_VERSION).toBe('11')
+  test('PROMPT_VERSION is 13 and the default prompt is unchanged by the new section', () => {
+    expect(PROMPT_VERSION).toBe('13')
     const snapshot = readFileSync(new URL('./__snapshots__/default.txt', import.meta.url), 'utf8')
     expect(buildPrompt().text).toBe(snapshot)
     expect(buildPrompt().text).not.toContain('## Skills')

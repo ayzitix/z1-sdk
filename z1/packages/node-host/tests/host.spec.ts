@@ -249,12 +249,12 @@ test('a redirect between allowlisted hosts is followed', async () => {
   }
 }, 20_000)
 
-test('process.start is gated by process.spawn and owns a real task', async () => {
+test('background.start is gated by process.spawn and owns a real task', async () => {
   const denied = createWorker(freshProbes())
   await denied.start()
   await expect(
     denied.execute('com.example.echo.tasker', {}, {}, null),
-  ).rejects.toThrow(/capability denied for process\.start .*no process\.spawn capability granted/)
+  ).rejects.toThrow(/capability denied for background\.start .*no process\.spawn capability granted/)
 
   const probes = freshProbes()
   const allowed = createWorker(probes, {

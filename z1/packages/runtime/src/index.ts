@@ -12,6 +12,7 @@ export type {
   RunOptions,
   RunResult,
   RuntimeServices,
+  ToolMutation,
   ToolService,
 } from './types.ts'
 export { RunFailure } from './errors.ts'

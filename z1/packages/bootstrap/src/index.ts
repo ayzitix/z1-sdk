@@ -9,6 +9,8 @@ export {
   loadRuntimeConfig,
 } from './config.ts'
 export type { LoadRuntimeConfigOptions, FsMode, RuntimeConfig } from './config.ts'
+export { checkpointsEnabled, checkpointScope, withRunCheckpoints } from './checkpoints.ts'
+export type { CheckpointRunFacts } from './checkpoints.ts'
 export { createLocalFsService } from './fs-local.ts'
 export { createTemplateRegistry } from './templates.ts'
 export {
@@ -54,3 +56,18 @@ export type {
   McpServerStatus,
   McpServers,
 } from '@z1/mcp'
+// `z1-cli` fires the three session-scoped events through `runtime.hooks` and
+// prints its one-line config notes, so the layer's own types belong here rather
+// than behind a second import.
+export { createHooksService, hookContext, loadHooksConfig } from '@z1/hooks'
+export type {
+  HookContext,
+  HookEvent,
+  HookEventResult,
+  HookRunEntry,
+  HookSpec,
+  HooksConfig,
+  HooksConfigFile,
+  HooksService,
+  SessionHookInputs,
+} from '@z1/hooks'

@@ -54,6 +54,9 @@
       "path": "./packages/mcp"
     },
     {
+      "path": "./packages/hooks"
+    },
+    {
       "path": "./packages/skills"
     },
     {
@@ -70,6 +73,12 @@
     },
     {
       "path": "./packages/tool-creator"
+    },
+    {
+      "path": "./packages/checkpoints"
+    },
+    {
+      "path": "./packages/lsp"
     },
     {
       "path": "./apps/cli"

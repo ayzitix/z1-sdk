@@ -45,7 +45,7 @@ import {
   serviceCallProcessOwner,
   type RunProcessOwner,
 } from './process-run.ts'
-import { ProcessTaskError, ProcessTasks } from './process-tasks.ts'
+import { BackgroundTaskError, BackgroundTasks, backgroundTasksDir } from './background.ts'
 import type {
   FsListEntry,
   FsListResult,
@@ -690,8 +690,13 @@ export class ModuleWorker {
    * from a healthy one that simply finished after the cancel crossed it.
    */
   readonly #aborting = new Map<number, NodeJS.Timeout>()
-  /** Host-owned long-running children; they die with this worker. */
-  readonly #tasks = new ProcessTasks()
+  /**
+   * Host-owned long-running children, backed by `.z1/bg` under the workspace.
+   *
+   * They outlive a run and die with this worker — or with the process, through
+   * the exit hook `BackgroundTasks` installs.
+   */
+  readonly #tasks: BackgroundTasks
   readonly #serviceCalls = new Map<number, PendingServiceCall>()
   #child: ChildProcess | undefined
   #state: 'idle' | 'starting' | 'ready' | 'dead' | 'disposed' = 'idle'
@@ -720,6 +725,7 @@ export class ModuleWorker {
     this.#bootstrapPackage = bootstrapPackageRoot(this.#bootstrap)
     this.#moduleId = options.moduleId ?? 'unknown'
     this.#moduleVersion = options.moduleVersion ?? '0.0.0'
+    this.#tasks = new BackgroundTasks({ dir: backgroundTasksDir(this.#workspace) })
   }
 
   get packageName(): string {
@@ -1742,29 +1748,32 @@ export class ModuleWorker {
         }
         return this.#runProcess(request, owner)
       }
-      case 'process.start': {
-        if (!isRecord(args)) throw new Error('process.start requires { command }')
+      case 'background.start': {
+        if (!isRecord(args)) throw new Error('background.start requires { command }')
         const command = args['command']
         if (typeof command !== 'string' || command.trim().length === 0) {
-          throw new Error('process.start requires a non-empty command')
+          throw new Error('background.start requires a non-empty command')
         }
         const allowed = checkProcess(this.#capabilities, command)
         if (!allowed.ok) {
-          throw this.#denied(nodeId, 'process.start', command, allowed.reason)
+          throw this.#denied(nodeId, 'background.start', command, allowed.reason)
         }
         const rawArgs = args['args']
         if (rawArgs !== undefined && (!Array.isArray(rawArgs) || rawArgs.some((entry) => typeof entry !== 'string'))) {
-          throw new Error('process.start args must be an array of strings')
+          throw new Error('background.start args must be an array of strings')
         }
         const taskArgs = rawArgs ?? []
         const rawCwd = args['cwd']
+        // Same rule as `process.run`, verbatim: the module directory is this
+        // call's own working directory by default, and a requested one must be
+        // inside the grant. The *workspace* default belongs to the tool, which
+        // knows it and resolves it there — a module with a narrower `fs.read`
+        // grant never inherits the workspace root from a capability call.
         const requestCwd = typeof rawCwd === 'string' ? rawCwd : this.#moduleDir
-        // Same rule as `process.run`: the module directory is its own working
-        // directory by default; a requested one must be inside the grant.
         if (typeof rawCwd === 'string') {
           const cwdCheck = checkFsReal(this.#capabilities, 'read', rawCwd, this.#moduleDir)
           if (!cwdCheck.ok) {
-            throw this.#denied(nodeId, 'process.start', `cwd ${rawCwd}`, cwdCheck.reason)
+            throw this.#denied(nodeId, 'background.start', `cwd ${rawCwd}`, cwdCheck.reason)
           }
         }
         const env: Record<string, string> = {}
@@ -1777,36 +1786,43 @@ export class ModuleWorker {
           command,
           args: taskArgs,
           cwd: resolve(this.#moduleDir, requestCwd),
+          // The ambient call context the host already has, never an argument a
+          // module could invent: the run id for a node execution, the call
+          // token (`service-call:N`) for a service call, which has no run path.
+          runId: execution?.scope?.runId ?? owner,
           ...(Object.keys(env).length === 0 ? {} : { env }),
         })
       }
-      case 'process.poll': {
+      case 'background.output': {
         if (!isRecord(args) || typeof args['id'] !== 'string') {
-          throw new Error('process.poll requires { id }')
+          throw new Error('background.output requires { id }')
         }
         const cursor = typeof args['cursor'] === 'number' ? args['cursor'] : undefined
         const limit = typeof args['limit'] === 'number' ? args['limit'] : undefined
         return this.#taskCall(() =>
-          this.#tasks.poll({
+          this.#tasks.read({
             id: args['id'] as string,
             ...(cursor === undefined ? {} : { cursor }),
             ...(limit === undefined ? {} : { limit }),
           }),
         )
       }
-      case 'process.kill': {
+      case 'background.stop': {
         if (!isRecord(args) || typeof args['id'] !== 'string') {
-          throw new Error('process.kill requires { id }')
+          throw new Error('background.stop requires { id }')
         }
         const signal = typeof args['signal'] === 'string' ? args['signal'] : undefined
-        return this.#taskCall(() =>
-          this.#tasks.kill({
+        return this.#tasks
+          .stop({
             id: args['id'] as string,
             ...(signal === undefined ? {} : { signal: signal as NodeJS.Signals }),
-          }),
-        )
+            stoppedBy: 'model',
+          })
+          .catch((error: unknown) => {
+            throw error instanceof BackgroundTaskError ? new Error(error.message) : error
+          })
       }
-      case 'process.list':
+      case 'background.list':
         return this.#tasks.list()
       case 'net.request':
         return this.#netRequest(nodeId, args)
@@ -1847,12 +1863,12 @@ export class ModuleWorker {
     }
   }
 
-  /** A task id from a previous call is the only authority `poll`/`kill` need. */
+  /** A task id from a previous call is the only authority `read`/`stop` need. */
   #taskCall<T>(call: () => T): T {
     try {
       return call()
     } catch (error) {
-      if (error instanceof ProcessTaskError) throw new Error(error.message)
+      if (error instanceof BackgroundTaskError) throw new Error(error.message)
       throw error as Error
     }
   }

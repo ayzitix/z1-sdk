@@ -57,6 +57,32 @@ export const PROCESS_ENV_ALLOWED_PREFIXES: readonly string[] = ['LC_']
 /** Suffixes copied from the host environment (HTTP_PROXY, NO_PROXY, http_proxy, ...). */
 export const PROCESS_ENV_ALLOWED_SUFFIXES: readonly string[] = ['_PROXY']
 
+/**
+ * Names a Windows child cannot reliably start without, copied on top of
+ * {@link baseProcessEnv}.
+ *
+ * `SystemRoot` and `PATHEXT` are what `cmd`, `npm` shims and a bare `node` lookup
+ * actually need; the rest are paths and counts every process of this user already
+ * has, so none of them is a secret. The list deliberately does **not** widen
+ * `baseProcessEnv`, whose threat model is module code the host runs: a host child
+ * the user wrote down (an MCP server, a hook) gets these, a module's `process.run`
+ * does not. It lives here rather than in `@z1/mcp` because two packages now need
+ * one list, and two copies of a Windows allowlist is how one of them goes stale.
+ */
+export const WINDOWS_CHILD_ENV: readonly string[] = [
+  'SystemRoot',
+  'windir',
+  'ComSpec',
+  'PATHEXT',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'USERPROFILE',
+  'ProgramFiles',
+  'ProgramData',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+]
+
 export interface RunProcessOptions {
   cwd: string
   /** Overrides merged on top of {@link baseProcessEnv}. */
@@ -66,6 +92,24 @@ export interface RunProcessOptions {
   maxOutputBytes: number
   /** Everything written to the child's stdin, which is then closed. */
   stdin?: string
+  /**
+   * An owner that can end the child early.
+   *
+   * A run that is aborted (Ctrl-C, a cancelled turn) must not wait out the
+   * child's deadline: abort signals the group SIGTERM, SIGKILLs whatever is left
+   * after {@link PROCESS_KILL_GRACE_MS}, and settles with `cancelled: true` once
+   * the child is gone. Without it a 10 s tool makes an interrupt take 10 s.
+   */
+  signal?: AbortSignal
+  /**
+   * Hand the argv to the child without Node's own quoting.
+   *
+   * Only a caller that *is* a shell wants this: `cmd /d /s /c` needs its command
+   * line exactly as written (Node escapes an inner quote as `\\"`, which `cmd`
+   * does not understand, so a quoted executable path would silently become a
+   * different command). Every other child keeps the default quoting.
+   */
+  windowsVerbatimArguments?: boolean
   /**
    * The execution or service call that asked for this child.
    *
@@ -81,7 +125,7 @@ export interface RunProcessOptions {
    * early keeps it only while nobody cancels that call; on cancel the whole
    * group is SIGTERMed and then SIGKILLed. Before ownership existed such a
    * child survived until the runtime was disposed. A tool that needs a child to
-   * outlive its call must use `process.start`, which `ProcessTasks` owns.
+   * outlive its call must use `background.start`, which `BackgroundTasks` owns.
    */
   owner?: RunProcessOwner
 }
@@ -183,10 +227,10 @@ interface PendingSegment {
  *
  * `detached: true` puts each child in its own process group, which is what
  * makes the timeout sweep work — and also what lets it outlive the host that
- * spawned it. Nothing else owns these children: {@link ProcessTasks} only knows
- * `process.start` tasks, so a host shutdown would leave every in-flight
- * `process.run` running. This registry is what makes them ownable, so they can
- * be reaped on dispose and on process exit.
+ * spawned it. Nothing else owns these children: `BackgroundTasks` keeps its own
+ * registry of `background.start` groups, so a host shutdown would leave every
+ * in-flight `process.run` running. This registry is what makes them ownable, so
+ * they can be reaped on dispose and on process exit.
  *
  * Entries are removed on `exit` and `error`; a pid is only ever signalled
  * while its own record is still in the map.
@@ -215,13 +259,20 @@ const liveRunProcessesByOwner = new Map<RunProcessOwner, Set<ChildProcess>>()
 function signalGroupOf(child: ChildProcess, signal: NodeJS.Signals): void {
   const pid = child.pid
   if (pid === undefined) return
-  try {
-    process.kill(-pid, signal)
-    return
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code
-    // ESRCH: the group is already gone; nothing to signal.
-    if (code === 'ESRCH') return
+  // A negative pid is a POSIX process *group*. Windows has no such thing, and
+  // `process.kill(-pid, …)` there fails with ESRCH — the same code POSIX uses
+  // for "nothing is there". Attempting it first would therefore read "this
+  // platform has no groups" as "the child is already gone" and signal nothing at
+  // all, which is how a timed-out child used to survive its own timeout.
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      // ESRCH: the group is already gone; nothing to signal.
+      if (code === 'ESRCH') return
+    }
   }
   try {
     child.kill(signal)
@@ -421,8 +472,8 @@ export function killRunProcessesFor(
  *
  * Used by `ModuleWorker.dispose()` and by the process `exit` hook installed in
  * {@link installRunProcessExitReaper}. It only touches children this process
- * spawned through {@link runProcess}; `process.start` tasks are owned by
- * `ProcessTasks` and unaffected.
+ * spawned through {@link runProcess}; `background.start` tasks are owned by
+ * `BackgroundTasks` and unaffected.
  */
 export async function killAllRunProcesses(
   signal: NodeJS.Signals = 'SIGTERM',
@@ -507,6 +558,7 @@ export function runProcess(
     let keptBytes = 0
     let outputLimit = false
     let timedOut = false
+    let cancelled = false
     let closed = false
     let settled = false
     let timer: NodeJS.Timeout | undefined
@@ -524,6 +576,7 @@ export function runProcess(
       // still works with the window hidden: the tool's output comes back
       // through the pipes, and cancellation still signals the whole tree.
       windowsHide: true,
+      windowsVerbatimArguments: options.windowsVerbatimArguments === true,
       stdio: [options.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     })
 
@@ -531,6 +584,11 @@ export function runProcess(
     const signalGroup = (signal: NodeJS.Signals): void => {
       signalGroupOf(child, signal)
     }
+
+    // An already-aborted signal must not leave a child running: register and
+    // fire, in that order, so the listener cannot miss the event.
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    if (options.signal?.aborted === true) onAbort()
 
     // Owned from the moment it has a pid: a host shutdown reaps this child the
     // same way a timeout does, and a cancel reaps it by owner. `exit` always
@@ -552,6 +610,7 @@ export function runProcess(
       closed = true
       if (timer !== undefined) clearTimeout(timer)
       if (graceTimer !== undefined) clearTimeout(graceTimer)
+      options.signal?.removeEventListener('abort', onAbort)
       resolve(outcome)
     }
 
@@ -561,7 +620,24 @@ export function runProcess(
       closed = true
       if (timer !== undefined) clearTimeout(timer)
       if (graceTimer !== undefined) clearTimeout(graceTimer)
+      options.signal?.removeEventListener('abort', onAbort)
       reject(error)
+    }
+
+    /**
+     * Abort: ask the group to stop, then insist after the same grace a timeout
+     * gets, and let `close` settle with `cancelled: true`. SIGKILL is armed
+     * unconditionally, so an abort settles in bounded time even when the child
+     * ignores SIGTERM.
+     */
+    function onAbort(): void {
+      if (closed || cancelled) return
+      cancelled = true
+      signalGroup('SIGTERM')
+      graceTimer = setTimeout(() => {
+        if (!closed) signalGroup('SIGKILL')
+      }, PROCESS_KILL_GRACE_MS)
+      graceTimer.unref?.()
     }
 
     /** Keep at most the remaining shared budget; drain (and drop) past it. */
@@ -674,6 +750,7 @@ export function runProcess(
         maxOutputBytes,
         segments,
         durationMs: Date.now() - started,
+        ...(cancelled ? { cancelled: true } : {}),
       })
     })
   })

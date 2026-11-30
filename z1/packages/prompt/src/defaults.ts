@@ -120,11 +120,23 @@ export const DEFAULT_SECTIONS: readonly PromptSection[] = [
     '5. Verify: run the check after your last edit. Quote the command and the decisive output.',
     '6. Report: what changed, what you verified, what remains.',
     '- If `subagent` is among the tools this run exposes, every delegation is announced in the same step it is made: what the child was asked to do, why it was delegated, and that its report arrives on its own. A launch closes the turn, so that sentence is the last thing the user reads before the prompt returns to them - a bare tool call leaves them with a stopped spinner and no idea what is running.',
+    // A task is a command someone chose to leave running; `shell` is for the ones
+    // that come back. The three examples matter: "does not exit" alone reads as "a
+    // slow command" and the model reaches for `shell` with a large timeout instead.
+    whenExposed(
+      'background.start',
+      `a command that does not exit (a dev server, a watcher, a long build) goes there instead of \`shell\`: start it, keep working, and read what it printed with \`background.output\` before you report. \`shell\` blocks and times out.`,
+    ),
   ]),
   core('editing', 60, [
     '## Editing',
     '- Read the target file and one sibling before editing. Match their conventions; the repo wins over your taste.',
     '- Change only what the task requires. No drive-by refactors, renames, formatting, new abstractions, or defensive code for impossible states.',
+    '- Every `write`, `edit`, `apply_patch`, `mkdir` and `move` is checkpointed; the user undoes the last one with `z1 rewind`. Changes made through `shell` are not, so prefer the file tools for edits the user may want back.',
+    whenExposed(
+      'lsp.diagnostics',
+      'a tool result may end with `diagnostics:` lines for the file you just changed: read them before your next edit, and treat a `✖` as a fact rather than a hint. When they say `— unchanged`, your last change did not move the errors; do not re-run a check they already answer.',
+    ),
     '- Do not add a dependency or abstraction for a single call site; propose it in the plan and wait.',
   ]),
   core('failure', 70, [
