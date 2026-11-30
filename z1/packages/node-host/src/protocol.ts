@@ -121,6 +121,41 @@ export interface ProcessRunResult {
 }
 
 /**
+ * `artifacts.putFile`: store one image's bytes under their content hash.
+ *
+ * The module names a file and gets back a digest, a sniffed mime and the two
+ * dimensions — never the bytes. That is the whole reason the read happens on
+ * this side of the broker: the module decides *what* to store, the host decides
+ * whether it may and performs the read.
+ */
+export interface ArtifactPutFileRequest {
+  /** Absolute or workspace-relative; gated by the module's `fs.read` grant. */
+  path?: string
+  /**
+   * Base64 of the bytes, for a caller that holds no file (a browser drop).
+   * Refused together with `path`, and requires `name`. Gated by the same
+   * `fs.read` grant as `path` — a module that may not read files may not use
+   * the store at all.
+   */
+  data?: string
+  /** Display name for a `data` upload; ignored with `path`, which has one. */
+  name?: string
+  /** Overrides the sniffed mime only when it agrees with the bytes; a lie is refused. */
+  mime?: string
+  /** Defaults to `MAX_IMAGE_BYTES`; clamped to it. */
+  maxBytes?: number
+}
+
+/** What `artifacts.putFile` answers: everything a `MessagePart` needs but its name. */
+export interface ArtifactPutFileResult {
+  digest: string
+  mime: string
+  bytes: number
+  width: number
+  height: number
+}
+
+/**
  * Task lifecycle.
  *
  * `stopping` means a signal was sent, not that the process is dead. `exited`

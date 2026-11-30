@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "com.example.background-task",
+  "version": "1.0.0",
+  "title": "Background task module",
+  "description": "One node that starts a host-owned child which outlives its own worker.",
+  "license": "MIT",
+  "engines": { "z1": ">=0.1.0" },
+  "entry": "index.js",
+  "nodes": [
+    {
+      "id": "com.example.background-task.dev",
+      "version": "1.0.0",
+      "title": "Dev",
+      "category": "example",
+      "inputs": [],
+      "outputs": [
+        { "kind": "data", "id": "task", "schema": { "type": "string" } },
+        { "kind": "data", "id": "taskPid", "schema": { "type": "string" } },
+        { "kind": "data", "id": "workerPid", "schema": { "type": "string" } }
+      ]
+    }
+  ],
+  "capabilities": {}
+}

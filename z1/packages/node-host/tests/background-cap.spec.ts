@@ -6,9 +6,13 @@
  * test with toy constants would not prove the invariant a person relies on: a
  * read at any cursor either returns bytes or says exactly how many were
  * dropped, and `droppedBytes + stat(out.log).size === size` at every instant.
+ *
+ * The crash cases hand-build the state a compaction leaves when it dies inside
+ * its window, because the damage is in what a *restarted* reader makes of two
+ * files that no longer agree.
  */
 
-import { readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { afterEach, expect, test, vi } from 'vitest'
@@ -17,12 +21,15 @@ import { afterEach, expect, test, vi } from 'vitest'
 // default turns an honest pass into a flake.
 vi.setConfig({ testTimeout: 30_000 })
 
+import type { BackgroundTaskRecord } from '../src/index.ts'
 import {
+  BACKGROUND_SCHEMA_VERSION,
   BackgroundTasks,
   KEEP_LOG_BYTES,
   MAX_LOG_BYTES,
   backgroundLogBytes,
   readBackgroundTaskRecord,
+  writeBackgroundTaskRecord,
 } from '../src/index.ts'
 import { removeDir, tempDir, waitFor } from './background-fixture.ts'
 
@@ -195,4 +202,131 @@ test('a missing out.log is reported as missing bytes, not silently zero', async 
   expect(read.size).toBe(0)
   expect(read.missingBytes).toBeGreaterThan(0)
   expect(statSync(join(dir, started.id)).isDirectory()).toBe(true)
+})
+
+/**
+ * A finished record, with the two byte fields a compaction crash is about.
+ *
+ * The first is the head the record says it already dropped, the second the file
+ * length it says it saw when it wrote that.
+ */
+function finishedRecord(
+  taskDir: string,
+  id: string,
+  droppedBytes: number,
+  retainedBytes: number,
+): BackgroundTaskRecord {
+  return {
+    schemaVersion: BACKGROUND_SCHEMA_VERSION,
+    id,
+    state: 'exited',
+    command: 'node',
+    args: [],
+    cwd: taskDir,
+    cwdLabel: '.',
+    pid: null,
+    pgid: null,
+    host: { pid: process.pid, startedAt: Date.now(), workspace: taskDir },
+    runId: 'run_compaction_crash',
+    startedAt: Date.now(),
+    endedAt: Date.now(),
+    exitCode: 0,
+    signal: null,
+    killSignal: null,
+    stoppedBy: null,
+    droppedBytes,
+    retainedBytes,
+    capped: droppedBytes > 0,
+    binaryChunks: 0,
+    readCursor: 0,
+    notified: true,
+    revision: 0,
+  }
+}
+
+test('a compaction that dies before its record still maps every cursor exactly', async () => {
+  // The stream in the file is [6, 16): a first compaction dropped 6 bytes and a
+  // second keeps the newest 4, so the file before that second rename holds all
+  // 10 bytes and after it holds "GHIJ". Both mid-states are built by hand,
+  // because a crash is exactly the state no run produces for a reader to see.
+  const dir = tempDir()
+  const id = 'bg_0badcafe'
+  const taskDir = join(dir, id)
+  mkdirSync(taskDir, { recursive: true })
+  const long = 'ABCDEFGHIJ'
+  const tail = 'GHIJ'
+  const lay = (log: string, droppedBytes: number, retainedBytes: number): void => {
+    writeFileSync(join(taskDir, 'out.log'), log)
+    writeBackgroundTaskRecord(taskDir, finishedRecord(taskDir, id, droppedBytes, retainedBytes))
+  }
+  const open: BackgroundTasks[] = []
+  const store = (): BackgroundTasks => {
+    const tasks = new BackgroundTasks({ dir })
+    open.push(tasks)
+    return tasks
+  }
+  try {
+    // 1. The record describes the long file and the rename has not happened.
+    lay(long, 6, 10)
+    const beforeRename = store()
+    const before = beforeRename.read({ id })
+    expect(before.size).toBe(16)
+    expect(before.droppedBytes).toBe(6)
+    // Cursor 0 is before the window the first compaction left, and says so.
+    expect(before.truncated).toBe(true)
+    expect(before.output).toBe(long)
+    expect(before.more).toBe(false)
+    // At the end of the stream there is nothing to hand back: a cursor is never
+    // given a byte it has already had.
+    expect(beforeRename.read({ id, cursor: before.size }).output).toBe('')
+
+    // 2. The rename happened and the record that names the drop did not.
+    lay(tail, 6, 10)
+    const afterRename = store()
+    const after = afterRename.read({ id })
+    // Size does not move with the rename, and the drop is derived from the
+    // file's own size rather than from the record that never got written.
+    expect(after.size).toBe(16)
+    expect(after.droppedBytes).toBe(12)
+    expect(after.droppedBytes + backgroundLogBytes(dir, id)).toBe(after.size)
+    expect(after.truncated).toBe(true)
+    // The missing head is accounted for, not merely absent: it belongs to
+    // `droppedBytes` now, so the read says "12 bytes dropped" rather than
+    // "6 bytes unaccounted for".
+    expect(after.missingBytes).toBeUndefined()
+    expect(after.output).toBe(tail)
+    // The exact read the defect produced: a cursor at the old end of the stream
+    // used to be handed "EFGHIJ", bytes it had already been given, and the
+    // arithmetic stayed shifted because the record said so for ever.
+    const oldEnd = afterRename.read({ id, cursor: 10 })
+    expect(oldEnd.truncated).toBe(true)
+    expect(oldEnd.output).toBe(tail)
+    expect(oldEnd.output).not.toContain('EFGHIJ')
+    expect(oldEnd.cursor).toBe(16)
+    // The dropped head is folded into the record on load, so a later record
+    // write cannot carry the old drop beside the new file length.
+    const repaired = readBackgroundTaskRecord(taskDir)
+    expect(repaired?.droppedBytes).toBe(12)
+    expect(repaired?.retainedBytes).toBe(4)
+    // From the retained head onwards every offset is exact.
+    const kept = afterRename.read({ id, cursor: 12 })
+    expect(kept.truncated).toBe(false)
+    expect(kept.output).toBe(tail)
+    expect(kept.more).toBe(false)
+    expect(afterRename.read({ id, cursor: 16 }).output).toBe('')
+
+    // 3. The record written after the rename names the same stream: the crash
+    // window costs at most one `truncated` read, never a different cursor map.
+    lay(tail, 12, 4)
+    const recorded = store()
+    const done = recorded.read({ id })
+    expect(done.size).toBe(after.size)
+    expect(done.droppedBytes).toBe(after.droppedBytes)
+    expect(done.output).toBe(after.output)
+    expect(done.cursor).toBe(after.cursor)
+    expect(recorded.read({ id, cursor: 10 }).output).toBe(tail)
+  } finally {
+    for (const tasks of open) await tasks.dispose()
+    removeDir(dir)
+  }
 })

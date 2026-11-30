@@ -20,6 +20,9 @@ import type {
 } from '@z1/runtime'
 import {
   ModuleRuntime,
+  backgroundTasksDir,
+  isTerminalBackgroundState,
+  readBackgroundTaskRecord,
   type WorkerHostServices,
   type WorkerLogEvent,
 } from '../src/index.ts'
@@ -30,14 +33,19 @@ const BAD_SERVICE = fileURLToPath(new URL('./fixtures/bad-service', import.meta.
 const NODE_BAD_SERVICE = fileURLToPath(
   new URL('./fixtures/node-bad-service', import.meta.url),
 )
+const BACKGROUND_TASK = fileURLToPath(
+  new URL('./fixtures/background-task', import.meta.url),
+)
 
 const UNIFIED_ID = 'com.example.unified'
 const SERVICE_ONLY_ID = 'com.example.service-only'
 const BAD_SERVICE_ID = 'com.example.bad-service'
 const NODE_BAD_ID = 'com.example.node-bad'
+const BACKGROUND_TASK_ID = 'com.example.background-task'
 
 const UNIFIED_PID_NODE = 'com.example.unified.pid'
 const NODE_BAD_PID_NODE = 'com.example.node-bad.ping'
+const BACKGROUND_TASK_NODE = 'com.example.background-task.dev'
 
 const request: ChatRequest = {
   model: { provider: 'stub', model: 'stub-1' },
@@ -168,6 +176,16 @@ async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
   throw new Error('condition was not met in time')
 }
 
+/** Signal-0 probe: is this pid still a process? */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
 describe('one worker per module', () => {
   test('a node and its llm service share exactly one child', async () => {
     const { store, runtime } = await harness()
@@ -280,6 +298,74 @@ describe('respawn after a crash', () => {
     const outputs = await runNode(registry, UNIFIED_PID_NODE)
     expect(Number(outputs['pid'])).toBe(secondPid)
     expect(respawned?.alive).toBe(true)
+  }, 40_000)
+
+  test('a respawn retires the worker it replaces, so close() ends its task', async () => {
+    // A task is owned by the `BackgroundTasks` inside the worker that started
+    // it. Replacing that worker without disposing it strands the store: the
+    // dev server keeps running, its record keeps saying `running`, and
+    // `close()` has no path to either — the next `background.start` would be
+    // the one to reap it, as a crash.
+    const root = await mkdtemp(join(tmpdir(), 'z1-runtime-store-'))
+    roots.push(root)
+    const workspace = await mkdtemp(join(tmpdir(), 'z1-runtime-workspace-'))
+    roots.push(workspace)
+    const store = new ModuleStore(root)
+    const runtime = new ModuleRuntime({ store, workspace, services: hostServices([]) })
+    runtimes.push(runtime)
+    installModule(store, BACKGROUND_TASK, {
+      capabilities: { process: { spawn: ['node'] } },
+    })
+
+    const registry = await runtime.start()
+    const worker = runtime.workerFor(BACKGROUND_TASK_ID)
+    if (worker === undefined) throw new Error('background-task module did not load')
+    const outputs = await runNode(registry, BACKGROUND_TASK_NODE)
+    const taskId = String(outputs['task'])
+    const taskPid = Number(outputs['taskPid'])
+    const workerPid = Number(outputs['workerPid'])
+    const dir = backgroundTasksDir(workspace)
+    expect(pidAlive(taskPid)).toBe(true)
+    expect(readBackgroundTaskRecord(join(dir, taskId))?.state).toBe('running')
+
+    try {
+      // The module's child dies; nothing about the task belongs to it, so only a
+      // dispose can end the task.
+      process.kill(workerPid, 'SIGKILL')
+      await waitFor(() => worker.state === 'dead')
+      const respawned = runtime.workerFor(BACKGROUND_TASK_ID)
+      expect(respawned).toBeDefined()
+      expect(respawned).not.toBe(worker)
+
+      // The replacement's arrival is what retires the dead worker, so the task
+      // is stopped as a shutdown — `stoppedBy: "run-end"` — and not left for
+      // the crash sweep to call `orphaned`.
+      await waitFor(
+        () => {
+          const record = readBackgroundTaskRecord(join(dir, taskId))
+          return record !== undefined && isTerminalBackgroundState(record.state)
+        },
+        10_000,
+      )
+      await waitFor(() => !pidAlive(taskPid))
+      const settled = readBackgroundTaskRecord(join(dir, taskId))
+      expect(settled?.state).toBe('killed')
+      expect(settled?.stoppedBy).toBe('run-end')
+      expect(settled?.endedAt).not.toBeNull()
+
+      // `close()` ends every task: the predecessor's task is already gone and
+      // its record still says so, so no later start has to reap anything.
+      await runtime.dispose()
+      expect(pidAlive(taskPid)).toBe(false)
+      const afterClose = readBackgroundTaskRecord(join(dir, taskId))
+      expect(afterClose?.state).toBe('killed')
+      expect(afterClose?.stoppedBy).toBe('run-end')
+      // The crash sweep marks a record it reclaimed; this one never needed it.
+      expect(afterClose?.notified).toBe(false)
+    } finally {
+      // A red run must not leak the very child this test is about.
+      if (pidAlive(taskPid)) process.kill(taskPid, 'SIGKILL')
+    }
   }, 40_000)
 })
 

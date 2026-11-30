@@ -38,6 +38,7 @@ interface HarnessOptions {
   maxTasks?: number
   maxLogBytes?: number
   keepLogBytes?: number
+  maxTotalLogBytes?: number
   shortExitGraceMs?: number
 }
 
@@ -219,6 +220,87 @@ test('a command that exits within the grace is reported by start, with its stder
   const record = readBackgroundTaskRecord(join(dir, started.id))
   expect(record?.state).toBe('exited')
   expect(record?.endedAt).not.toBeNull()
+})
+
+test('the store keeps its logs under one byte budget, deleting the oldest whole', async () => {
+  // 10 KiB for three tasks that print 4 KiB each: the third append is the
+  // moment the workspace passes its budget, and the oldest finished task is
+  // what pays. Without a budget these three would sit in `.z1/bg` until some
+  // later `background.start` happened to prune them.
+  const budget = 10 * 1024
+  const { tasks, work, dir } = harness({ maxTotalLogBytes: budget })
+  const body = (digit: number): string => String(digit).repeat(4096)
+  const run = async (digit: number): Promise<string> => {
+    const started = await tasks.start({
+      command: process.execPath,
+      args: ['-e', `process.stdout.write('${body(digit)}')`],
+      cwd: work,
+    })
+    await settled(tasks, started.id)
+    return started.id
+  }
+  const oldest = await run(0)
+  const middle = await run(1)
+  const newestId = await run(2)
+
+  // The oldest left whole: no directory, no record, no log, and an id that now
+  // reads as unknown rather than as an empty stream.
+  expect(existsSync(join(dir, oldest))).toBe(false)
+  expect(tasks.list().map((task) => task.id)).toEqual([middle, newestId])
+  expect(() => tasks.read({ id: oldest })).toThrow(/^E_UNKNOWN_ID/)
+
+  // The newest is untouched: the full 4 KiB, same bytes, same size.
+  const newest = tasks.read({ id: newestId, limit: 8192 })
+  expect(newest.size).toBe(4096)
+  expect(newest.output).toBe(body(2))
+  expect(newest.truncated).toBe(false)
+  expect(backgroundLogBytes(dir, newestId)).toBe(4096)
+
+  // And the total on disk is back under the budget, by the size of the log
+  // that was deleted rather than by shortening what was left.
+  const total =
+    backgroundLogBytes(dir, middle) + backgroundLogBytes(dir, newestId)
+  expect(total).toBe(2 * 4096)
+  expect(total).toBeLessThan(budget)
+})
+
+test('a reload enforces the budget a dead host left behind', async () => {
+  // The store that wrote these files is gone; the next reader is the one that
+  // sees 12 KiB against a 10 KiB budget. Loading records is an enforcement
+  // point for exactly this reason: there may be no `start` for a long time.
+  const dir = tempDir()
+  const work = tempDir('z1-bg-work-')
+  try {
+    const first = new BackgroundTasks({ dir })
+    const run = async (digit: number): Promise<string> => {
+      const started = await first.start({
+        command: process.execPath,
+        args: ['-e', `process.stdout.write('${String(digit).repeat(4096)}')`],
+        cwd: work,
+      })
+      await waitFor(
+        () => first.read({ id: started.id }).endedAt !== null,
+        15_000,
+        `task ${digit} to settle`,
+      )
+      return started.id
+    }
+    const oldest = await run(0)
+    const middle = await run(1)
+    const newestId = await run(2)
+    await first.dispose()
+
+    const reopened = new BackgroundTasks({ dir, maxTotalLogBytes: 10 * 1024 })
+    try {
+      expect(reopened.list().map((task) => task.id)).toEqual([middle, newestId])
+      expect(existsSync(join(dir, oldest))).toBe(false)
+    } finally {
+      await reopened.dispose()
+    }
+  } finally {
+    removeDir(dir)
+    removeDir(work)
+  }
 })
 
 test('a command that does not exist is E_NO_SPAWN with the ENOENT sentence', async () => {

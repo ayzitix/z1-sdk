@@ -107,6 +107,8 @@ export type {
 } from './services.ts'
 export { ModuleServiceRuntime, StartedServiceRegistry } from './services.ts'
 export type {
+  ArtifactPutFileRequest,
+  ArtifactPutFileResult,
   BackgroundTaskReadRequest,
   BackgroundTaskSnapshot,
   BackgroundTaskStartRequest,
@@ -119,6 +121,17 @@ export type {
   WorkerNodeInfo,
   WorkerServiceInfo,
 } from './protocol.ts'
+export {
+  MAX_IMAGE_BYTES,
+  MAX_PIXELS_PER_STORED_BYTE,
+  describeImageRejection,
+  imageHeader,
+  readImageBytes,
+  readImageFile,
+  refusedFormat,
+  stripMetadata,
+} from './image.ts'
+export type { ImageHeader, RefusedFormat, StoredImage } from './image.ts'
 export {
   workerArtifactService,
   workerFsService,

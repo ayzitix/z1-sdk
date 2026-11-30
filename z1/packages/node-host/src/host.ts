@@ -26,6 +26,7 @@ import type {
 import {
   withLlmCallContext,
   type ApprovalService,
+  type ArtifactService,
   type FsService,
   type LlmCallContext,
   type LlmService,
@@ -46,7 +47,9 @@ import {
   type RunProcessOwner,
 } from './process-run.ts'
 import { BackgroundTaskError, BackgroundTasks, backgroundTasksDir } from './background.ts'
+import { MAX_IMAGE_BYTES, readImageBytes, readImageFile, type StoredImage } from './image.ts'
 import type {
+  ArtifactPutFileResult,
   FsListEntry,
   FsListResult,
   FsStatResult,
@@ -122,6 +125,12 @@ export interface WorkerHostServices {
   llmFor?: (runId: string) => LlmService | undefined
   tools: ToolService
   fs: FsService
+  /**
+   * Where a module's image bytes go. Absent on a host that was built without a
+   * store: `artifacts.putFile` then refuses rather than pretending, because a
+   * digest nobody can resolve is worse than a refused attach.
+   */
+  artifacts?: ArtifactService
   approval: ApprovalService
   /**
    * Approval channel for *service*-originated requests, resolved per run. Node
@@ -376,6 +385,16 @@ function parseServiceInfos(raw: unknown): WorkerServiceInfo[] {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * The per-file cap of an `artifacts.putFile` call, clamped to what this build
+ * accepts. A caller may ask for less (a UI with a smaller budget); asking for
+ * more is not a negotiation, so the answer is the ceiling.
+ */
+function artifactMaxBytes(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return MAX_IMAGE_BYTES
+  return Math.min(Math.floor(value), MAX_IMAGE_BYTES)
 }
 
 /**
@@ -1729,6 +1748,8 @@ export class ModuleWorker {
         if (!check.ok) throw this.#denied(nodeId, 'fs.stat', path, check.reason)
         return this.#statEntry(path)
       }
+      case 'artifacts.putFile':
+        return this.#putArtifactFile(nodeId, args)
       case 'process.run': {
         const request = parseProcessRun(args)
         const allowed = checkProcess(this.#capabilities, request.command)
@@ -1870,6 +1891,73 @@ export class ModuleWorker {
     } catch (error) {
       if (error instanceof BackgroundTaskError) throw new Error(error.message)
       throw error as Error
+    }
+  }
+
+  /**
+   * Store one image's bytes by content hash.
+   *
+   * This is the only place in the workspace that opens an image file, and it
+   * does so because a module asked: the module decides *what* is worth storing,
+   * the broker decides whether it may and performs the read. What comes back is
+   * a digest, a sniffed mime and the two dimensions — never the bytes, so no
+   * caller of this RPC ever holds the picture.
+   *
+   * `path` is gated by the same `fs.read` grant `fs.read` uses. `data` names no
+   * path, so it is gated by that grant *existing*: a module that may not read a
+   * file may not fill the store either, which is the one rule the two branches
+   * share.
+   *
+   * Every refusal that is a fact about the file reads as the complement of
+   * `` `${name} is ` `` (`is not an image: …`, `is 12582912 bytes, over the …`),
+   * because the caller holds the display name and this side never sees one.
+   */
+  async #putArtifactFile(nodeId: string, args: unknown): Promise<ArtifactPutFileResult> {
+    const store = this.#services.artifacts
+    if (store === undefined) {
+      throw new Error('artifacts.putFile: this host was built without an artifact store')
+    }
+    if (!isRecord(args)) throw new Error('artifacts.putFile requires { path } or { data, name }')
+    const path = args['path']
+    const data = args['data']
+    if (typeof path === 'string' && typeof data === 'string') {
+      throw new Error('artifacts.putFile takes either "path" or "data", not both')
+    }
+    const maxBytes = artifactMaxBytes(args['maxBytes'])
+    const declared = typeof args['mime'] === 'string' && args['mime'].length > 0 ? args['mime'] : undefined
+
+    let stored: StoredImage
+    if (typeof path === 'string' && path.length > 0) {
+      const check = checkFsReal(this.#capabilities, 'read', path, this.#moduleDir)
+      if (!check.ok) throw this.#denied(nodeId, 'artifacts.putFile', path, check.reason)
+      stored = await readImageFile(resolve(this.#moduleDir, path), maxBytes)
+    } else if (typeof data === 'string' && data.length > 0) {
+      const name = args['name']
+      if (typeof name !== 'string' || name.length === 0) {
+        throw new Error('artifacts.putFile requires "name" with "data"')
+      }
+      if ((this.#capabilities.fs?.read ?? []).length === 0) {
+        throw this.#denied(nodeId, 'artifacts.putFile', name, 'no fs.read capability granted')
+      }
+      stored = readImageBytes(new Uint8Array(Buffer.from(data, 'base64')), maxBytes)
+    } else {
+      throw new Error('artifacts.putFile requires a non-empty "path" or "data"')
+    }
+
+    const { header } = stored
+    if (declared !== undefined && declared !== header.mime) {
+      // A declared type the bytes contradict is exactly the mislabelled image
+      // that makes a provider reject a replayed transcript, so it is refused
+      // here rather than trusted.
+      throw new Error(`${declared} does not match the bytes, which are ${header.mime}`)
+    }
+    const digest = await store.put(stored.bytes, header.mime)
+    return {
+      digest,
+      mime: header.mime,
+      bytes: stored.bytes.byteLength,
+      width: header.width,
+      height: header.height,
     }
   }
 

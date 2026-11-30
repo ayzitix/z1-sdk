@@ -15,12 +15,21 @@
  * beginning, so every read of a 4 MiB log would decode 4 MiB to serve 64 KiB.
  *
  * `out.log` never exceeds {@link MAX_LOG_BYTES}. When an append would pass it,
- * the host keeps the most recent {@link KEEP_LOG_BYTES}, adds the removed
- * length to `droppedBytes` and writes the record **first**, so a reader in the
- * window between the two writes sees one extra `truncated` read instead of
- * losing bytes. Keeping the tail (not the head) is what makes the latest
- * output — the request that just failed, the port it just bound, a build's
- * error — always readable.
+ * the host keeps the most recent {@link KEEP_LOG_BYTES} in a new file, renames
+ * it over `out.log` and only then writes the record that names the drop. A
+ * crash in that window leaves a record that still counts bytes the file has
+ * already lost; a reader reconciles the two by the file's own size, so the
+ * cursor map is identical on both sides of the rename and the worst outcome is
+ * one extra `truncated` read. The record-first order would instead claim bytes
+ * are gone that are still in the file, which shifts every cursor for good.
+ * Keeping the tail (not the head) is what makes the latest output — the request
+ * that just failed, the port it just bound, a build's error — always readable.
+ *
+ * `.z1/bg` as a whole is bounded by {@link MAX_TOTAL_LOG_BYTES}. The store
+ * enforces it where bytes are appended and when it loads records, deleting the
+ * oldest finished tasks whole: a record is never shortened below its own cap
+ * to fit a budget, because a log cut without a `droppedBytes` count would lie
+ * about what it holds.
  *
  * The record (`task.json`) is the crash story: `host.pid` says which z1 owns
  * the child, so a later process can tell a live task from an orphan without a
@@ -88,6 +97,15 @@ export const MAX_OUTPUT_LIMIT = 1_048_576
 export const MAX_LOG_BYTES = 8 * 1024 * 1024
 /** What a compaction keeps, so the newest 4 MiB are always readable. */
 export const KEEP_LOG_BYTES = 4 * 1024 * 1024
+/**
+ * The budget for every `out.log` under one `.z1/bg`.
+ *
+ * {@link KEEP_FINISHED_TASKS} × {@link MAX_LOG_BYTES} is a 400 MiB workspace,
+ * and a workspace that ran that many chatty tasks kept all of it until the next
+ * `background.start`. Eight full logs is a ceiling a person can reason about
+ * while still holding the output of a day's tasks.
+ */
+export const MAX_TOTAL_LOG_BYTES = 64 * 1024 * 1024
 /** How long a stopped task has before SIGKILL. */
 export const KILL_GRACE_MS = 2_000
 /** How long `background.start` waits for a command that cannot start. */
@@ -154,7 +172,11 @@ export interface BackgroundTaskRecord {
   stoppedBy: 'model' | 'console' | 'run-end' | 'crash' | null
   /** Bytes removed from the head of the stream by a compaction. */
   droppedBytes: number
-  /** Bytes this host believes `out.log` holds; a floor when the file is shorter. */
+  /**
+   * Bytes `out.log` held when this record was written. A shorter file is read
+   * as "the head went away": the difference moves `droppedBytes` forward, which
+   * is what makes a compaction that died before writing its record harmless.
+   */
   retainedBytes: number
   capped: boolean
   binaryChunks: number
@@ -167,7 +189,10 @@ export interface BackgroundTaskRecord {
 /** One task as a reader that owns no child sees it, with its size from disk. */
 export interface BackgroundTaskListing {
   record: BackgroundTaskRecord
-  /** `droppedBytes + out.log` size: the absolute end of the stream. */
+  /**
+   * The drop resolved against `out.log`, plus the file's size: the absolute end
+   * of the stream, which is the same number on both sides of a compaction.
+   */
   size: number
   logPath: string
   taskDir: string
@@ -194,6 +219,8 @@ export interface BackgroundTasksOptions {
   maxTasks?: number
   maxLogBytes?: number
   keepLogBytes?: number
+  /** Bytes of log one workspace may hold; {@link MAX_TOTAL_LOG_BYTES}. */
+  maxTotalLogBytes?: number
   /**
    * How long `start` waits for a command that cannot live; {@link
    * SHORT_EXIT_GRACE_MS} in production. Injected by tests that assert the
@@ -329,10 +356,40 @@ export function readBackgroundTaskRecord(taskDir: string): BackgroundTaskRecord 
 }
 
 /**
+ * Where the retained window begins, given the record and the file on disk.
+ *
+ * A compaction renames the shorter file into place and writes the record that
+ * names the drop second, so a crash between the two leaves a record whose
+ * `retainedBytes` is longer than `out.log`. The bytes missing from the head are
+ * exactly the ones the compaction was about to declare, so they belong in
+ * `droppedBytes` and nowhere else: `droppedBytes + fileBytes` is then the same
+ * number before the rename and after it, and no cursor maps to a byte other
+ * than the one it names.
+ *
+ * Only a *present* file is read this way. `out.log` is renamed over and never
+ * removed, so an absent file is not this window — there is nothing to map, and
+ * the bytes are reported as missing instead of silently moved into the drop.
+ */
+function reconcileDroppedBytes(
+  record: BackgroundTaskRecord,
+  fileBytes: number,
+  present: boolean,
+): { droppedBytes: number; missingBytes: number } {
+  const claimed = Math.max(0, record.retainedBytes)
+  const missingBytes = Math.max(0, claimed - fileBytes)
+  if (!present || missingBytes === 0) {
+    return { droppedBytes: record.droppedBytes, missingBytes }
+  }
+  return { droppedBytes: record.droppedBytes + missingBytes, missingBytes }
+}
+
+/**
  * Every task under `dir`, oldest first, with `size` resolved from `out.log`.
  *
  * The console and the next-turn notice read the same files this class writes,
- * with no run in flight: one writer, two independent readers, one format.
+ * with no run in flight: one writer, two independent readers, one format. Each
+ * listing resolves its own drop the way a read does, so a store that died
+ * mid-compaction is still measured as the stream it was.
  */
 export function listBackgroundTasks(dir: string): readonly BackgroundTaskListing[] {
   let entries: string[]
@@ -347,10 +404,13 @@ export function listBackgroundTasks(dir: string): readonly BackgroundTaskListing
     const taskDir = join(dir, entry)
     const record = readBackgroundTaskRecord(taskDir)
     if (record === undefined || record.id !== entry) continue
+    const logPath = join(taskDir, BACKGROUND_LOG_FILE)
+    const fileBytes = backgroundLogBytes(dir, entry)
+    const { droppedBytes } = reconcileDroppedBytes(record, fileBytes, existsSync(logPath))
     listings.push({
       record,
-      size: record.droppedBytes + backgroundLogBytes(dir, entry),
-      logPath: join(taskDir, BACKGROUND_LOG_FILE),
+      size: droppedBytes + fileBytes,
+      logPath,
       taskDir,
     })
   }
@@ -616,6 +676,7 @@ export class BackgroundTasks {
   readonly #maxTasks: number
   readonly #maxLogBytes: number
   readonly #keepLogBytes: number
+  readonly #maxTotalLogBytes: number
   readonly #shortExitGraceMs: number
   readonly #records = new Map<string, TaskState>()
   #loaded = false
@@ -628,6 +689,7 @@ export class BackgroundTasks {
     this.#maxTasks = options.maxTasks ?? MAX_TASKS
     this.#maxLogBytes = options.maxLogBytes ?? MAX_LOG_BYTES
     this.#keepLogBytes = options.keepLogBytes ?? KEEP_LOG_BYTES
+    this.#maxTotalLogBytes = options.maxTotalLogBytes ?? MAX_TOTAL_LOG_BYTES
     this.#shortExitGraceMs = options.shortExitGraceMs ?? SHORT_EXIT_GRACE_MS
     mkdirSync(this.#dir, { recursive: true })
     const ignore = join(this.#dir, '.gitignore')
@@ -1015,7 +1077,7 @@ export class BackgroundTasks {
       const taskDir = join(this.#dir, entry)
       const file = readBackgroundTaskRecord(taskDir)
       if (file === undefined || file.id !== entry) continue
-      this.#records.set(entry, {
+      const state: TaskState = {
         taskDir,
         file,
         child: undefined,
@@ -1027,8 +1089,41 @@ export class BackgroundTasks {
         drainTimer: undefined,
         exited: undefined,
         settle: undefined,
-      })
+      }
+      this.#records.set(entry, state)
+      this.#reconcile(state)
     }
+    // A workspace that filled up while a previous host was alive has nobody to
+    // wait for another `start`: the budget is checked exactly when these records
+    // become visible again.
+    this.#enforceBudget()
+  }
+
+  /**
+   * Fold a file shorter than its record into `droppedBytes`, once, at load.
+   *
+   * Only a compaction shortens `out.log`, and it now renames the file before it
+   * writes the record, so this state is a crash in that window. Writing the
+   * derived drop down is what keeps every later record write consistent: a
+   * patch that carried the old `droppedBytes` together with the file's new
+   * length would read as a compaction that had not happened.
+   */
+  #reconcile(state: TaskState): void {
+    const logPath = join(state.taskDir, BACKGROUND_LOG_FILE)
+    let fileBytes = 0
+    try {
+      fileBytes = statSync(logPath).size
+    } catch {
+      return
+    }
+    const { droppedBytes } = reconcileDroppedBytes(state.file, fileBytes, true)
+    if (droppedBytes === state.file.droppedBytes) return
+    state.file = persist(state, {
+      droppedBytes,
+      retainedBytes: fileBytes,
+      capped: true,
+    })
+    state.fileBytes = fileBytes
   }
 
   #require(id: string): TaskState {
@@ -1054,6 +1149,56 @@ export class BackgroundTasks {
       rmSync(state.taskDir, { recursive: true, force: true })
       this.#records.delete(state.file.id)
     })
+    this.#enforceBudget()
+  }
+
+  /** Bytes of `out.log` this store holds across every task it knows. */
+  #totalLogBytes(): number {
+    let total = 0
+    for (const state of this.#records.values()) total += state.fileBytes
+    return total
+  }
+
+  /**
+   * Delete the oldest finished tasks until `.z1/bg` fits
+   * {@link MAX_TOTAL_LOG_BYTES}.
+   *
+   * The budget is spent on logs, which is where the ceiling came from: fifty
+   * records of an 8 MiB cap each, and nothing but `start()` ever looked at
+   * them. Enforcement sits on the append path, so a workspace that keeps
+   * spawning chatty tasks converges on the budget by itself, and on load, so a
+   * workspace left overflowing by a dead host is trimmed the first time a
+   * record is read.
+   *
+   * A task leaves whole — record and log together. Shortening a log below its
+   * own cap would have to claim bytes were dropped by a compaction that never
+   * ran; the per-task cap is the only place a stream is shortened, and it says
+   * so in `droppedBytes`. A later read of an evicted id is `E_UNKNOWN_ID`, which
+   * is true, rather than a shorter stream pretending to be the whole one. A task
+   * that is still running is never evicted: its child is alive and its record is
+   * the caller's only handle on it, so a workspace of running tasks may exceed
+   * the budget (each one still capped by {@link MAX_LOG_BYTES}), and the newest
+   * finished task stays as the one a person is about to read.
+   */
+  #enforceBudget(): void {
+    let total = this.#totalLogBytes()
+    if (total <= this.#maxTotalLogBytes) return
+    const finished = [...this.#records.values()].filter(
+      (state) => isTerminalBackgroundState(state.file.state) && state.child === undefined,
+    )
+    const evictable = finished
+      .sort(
+        (left, right) =>
+          (left.file.endedAt ?? left.file.startedAt) -
+          (right.file.endedAt ?? right.file.startedAt),
+      )
+      .slice(0, -1)
+    for (const state of evictable) {
+      if (total <= this.#maxTotalLogBytes) break
+      total -= state.fileBytes
+      rmSync(state.taskDir, { recursive: true, force: true })
+      this.#records.delete(state.file.id)
+    }
   }
 
   #signal(state: TaskState, signal: NodeJS.Signals): void {
@@ -1070,7 +1215,8 @@ export class BackgroundTasks {
    * piece always fits and the file can never pass its cap — with the shipped
    * numbers that is 64 KiB against a 4 MiB window. Compaction runs *before* the
    * piece that would overflow, on this tick and never inside a read, so
-   * `background.output` never pays for it.
+   * `background.output` never pays for it. The workspace budget is settled
+   * after a piece lands, because that is the only moment `.z1/bg` grows.
    */
   #append(state: TaskState, text: string): void {
     if (text.length === 0 || state.file.endedAt !== null) return
@@ -1106,16 +1252,24 @@ export class BackgroundTasks {
       state.fileBytes += bytes
       state.file.retainedBytes = state.fileBytes
       offset = end
+      this.#enforceBudget()
     }
   }
 
   /**
-   * Keep the newest {@link KEEP_LOG_BYTES}: record first, then the file.
+   * Keep the newest {@link KEEP_LOG_BYTES}: the file first, then the record.
    *
-   * A reader between the two writes sees a larger `droppedBytes` than the file
-   * implies, so it reports one extra truncated read instead of losing data. The
-   * kept head is moved to a character boundary, which is what keeps `out.log`
-   * valid UTF-8 by construction.
+   * The record that describes the long file is written before the rename, so a
+   * crash after the rename still says how long the file was; the record that
+   * names the drop is written after it. A crash in that window therefore reads
+   * as "the file lost its head", which {@link reconcileDroppedBytes} turns into
+   * the same `droppedBytes + fileBytes` the record had before — size and cursor
+   * map unchanged, and one extra `truncated` read for a cursor whose bytes are
+   * really gone. The reverse order would record a drop the file has not made,
+   * and every read after the restart would be shifted by it for good.
+   *
+   * The kept head is moved to a character boundary, which is what keeps
+   * `out.log` valid UTF-8 by construction.
    */
   #compact(state: TaskState): void {
     const logPath = join(state.taskDir, BACKGROUND_LOG_FILE)
@@ -1125,17 +1279,22 @@ export class BackgroundTasks {
     } catch {
       current = Buffer.alloc(0)
     }
+    state.fileBytes = current.length
+    // The pre-state: what the file holds now, before anything is moved. A crash
+    // after this line leaves a record that is true of the file as it still is.
+    state.file = persist(state, { retainedBytes: current.length })
     let start = Math.max(0, current.length - this.#keepLogBytes)
     for (let steps = 0; steps < 3 && isContinuation(current[start]); steps += 1) start += 1
     const tail = current.subarray(start)
+    const temp = join(state.taskDir, `${BACKGROUND_LOG_FILE}.tmp`)
+    writeFileSync(temp, tail, { mode: 0o600 })
+    renameSync(temp, logPath)
+    // The post-state: the drop the file has now actually taken.
     state.file = persist(state, {
       droppedBytes: state.file.droppedBytes + start,
       retainedBytes: tail.length,
       capped: state.file.capped || start > 0,
     })
-    const temp = join(state.taskDir, `${BACKGROUND_LOG_FILE}.tmp`)
-    writeFileSync(temp, tail, { mode: 0o600 })
-    renameSync(temp, logPath)
     state.fileBytes = tail.length
   }
 
@@ -1174,6 +1333,36 @@ export class BackgroundTasks {
   }
 
   /**
+   * The stream extent this record describes, resolved against `out.log`.
+   *
+   * Every cursor is mapped through here, so a record left one compaction behind
+   * the file and a record that names the drop agree on both `size` and the
+   * cursor arithmetic. {@link reconcileDroppedBytes} explains the derivation.
+   */
+  #extent(state: TaskState): {
+    dropped: number
+    fileBytes: number
+    size: number
+    missing: number
+  } {
+    const logPath = join(state.taskDir, BACKGROUND_LOG_FILE)
+    let fileBytes = 0
+    let present = true
+    try {
+      fileBytes = statSync(logPath).size
+    } catch {
+      present = false
+    }
+    const { droppedBytes, missingBytes } = reconcileDroppedBytes(state.file, fileBytes, present)
+    return {
+      dropped: droppedBytes,
+      fileBytes,
+      size: droppedBytes + fileBytes,
+      missing: missingBytes,
+    }
+  }
+
+  /**
    * The exact byte-range algorithm: one `pread` with 3 bytes of slop a side,
    * never handing back half a character, and a cursor that only ever counts
    * bytes actually returned.
@@ -1189,17 +1378,10 @@ export class BackgroundTasks {
     more: boolean
     truncated: boolean
     missing: number
+    dropped: number
   } {
     const logPath = join(state.taskDir, BACKGROUND_LOG_FILE)
-    let fileBytes = 0
-    try {
-      fileBytes = statSync(logPath).size
-    } catch {
-      fileBytes = 0
-    }
-    const dropped = state.file.droppedBytes
-    const missing = Math.max(0, state.file.retainedBytes - fileBytes)
-    const size = dropped + fileBytes
+    const { dropped, fileBytes, size, missing } = this.#extent(state)
     const truncated = cursor < dropped
     const from = truncated ? 0 : Math.min(Math.max(0, cursor - dropped), fileBytes)
     const end = Math.min(fileBytes, from + Math.max(0, limit))
@@ -1241,7 +1423,7 @@ export class BackgroundTasks {
     if (top < bot) top = bot
     const text = raw.subarray(bot, top).toString('utf8')
     const next = Math.min(size, dropped + rawStart + top)
-    return { size, text, cursor: next, more: next < size, truncated, missing }
+    return { size, text, cursor: next, more: next < size, truncated, missing, dropped }
   }
 
   #snapshot(state: TaskState, cursor: number, limit: number): BackgroundTaskSnapshot {
@@ -1251,17 +1433,17 @@ export class BackgroundTasks {
 
   /** A snapshot with no body: what `stop` and `list` need. */
   #meta(state: TaskState): BackgroundTaskSnapshot {
-    const size = state.file.droppedBytes + backgroundLogBytes(this.#dir, state.file.id)
+    const { dropped, size, missing } = this.#extent(state)
     const cursor = Math.min(state.file.readCursor, size)
-    const missing = Math.max(0, state.file.retainedBytes - (size - state.file.droppedBytes))
     return this.#describe(
       state,
       {
         size,
         cursor,
         more: cursor < size,
-        truncated: cursor < state.file.droppedBytes,
+        truncated: cursor < dropped,
         missing,
+        dropped,
       },
       '',
     )
@@ -1269,7 +1451,14 @@ export class BackgroundTasks {
 
   #describe(
     state: TaskState,
-    window: { size: number; cursor: number; more: boolean; truncated: boolean; missing: number },
+    window: {
+      size: number
+      cursor: number
+      more: boolean
+      truncated: boolean
+      missing: number
+      dropped: number
+    },
     output: string,
   ): BackgroundTaskSnapshot {
     const file = state.file
@@ -1288,7 +1477,7 @@ export class BackgroundTasks {
       cursor: window.cursor,
       size: window.size,
       more: window.more,
-      droppedBytes: file.droppedBytes,
+      droppedBytes: window.dropped,
       output,
       truncated: window.truncated,
       capped: file.capped,

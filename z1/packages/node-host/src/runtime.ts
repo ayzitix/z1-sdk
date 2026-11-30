@@ -103,6 +103,16 @@ export class ModuleRuntime {
   readonly #options: ModuleRuntimeOptions
   readonly #registry: NodeRegistry
   readonly #slots = new Map<string, ModuleSlot>()
+  /**
+   * Workers a respawn replaced, disposing off the respawn path.
+   *
+   * A `ModuleWorker` owns the background tasks its module started, so replacing
+   * it without disposing it makes that store unreachable: the task's child
+   * keeps running, its record keeps saying `running`, and `dispose()` has no
+   * path to either. Kept here so `dispose()` waits for every retirement the
+   * runtime started, however long the task shutdown takes.
+   */
+  readonly #retiring = new Set<Promise<void>>()
   #startPromise: Promise<NodeRegistry> | undefined
   #disposePromise: Promise<void> | undefined
   #disposed = false
@@ -193,8 +203,15 @@ export class ModuleRuntime {
     for (const slot of this.#slots.values()) {
       if (slot.worker !== undefined) workers.push(slot.worker)
     }
+    // A respawn already retired its predecessor, but that shutdown can still be
+    // waiting on the task grace: `close()` owns it too, and must not return
+    // while a dev server it replaced is still shutting down.
+    const retiring = [...this.#retiring]
     this.#slots.clear()
-    await Promise.allSettled(workers.map((worker) => worker.dispose()))
+    await Promise.allSettled([
+      ...workers.map((worker) => worker.dispose()),
+      ...retiring,
+    ])
   }
 
   /** Build the slot for a freshly seen module; `undefined` when inert. */
@@ -302,8 +319,17 @@ export class ModuleRuntime {
     return await starting
   }
 
-  /** Create the child and re-register the module's nodes idempotently. */
+  /**
+   * Create the child and re-register the module's nodes idempotently.
+   *
+   * The worker this one replaces is retired first, never abandoned: it still
+   * owns every background task its module started, and only a real `dispose()`
+   * writes those records as stopped. The retirement runs alongside the new
+   * handshake instead of delaying it, and `dispose()` awaits it.
+   */
   #spawn(slot: ModuleSlot): ModuleWorker {
+    const previous = slot.worker
+    if (previous !== undefined) this.#retire(previous)
     const { id: moduleId, version, limits } = slot.installed.manifest
     const worker = new ModuleWorker({
       moduleDir: slot.installed.directory,
@@ -323,6 +349,22 @@ export class ModuleRuntime {
     slot.worker = worker
     slot.failure = undefined
     return worker
+  }
+
+  /**
+   * Dispose a worker this slot no longer points at, tracking the promise.
+   *
+   * The rejection is swallowed on purpose: the worker being retired has already
+   * failed or exited, and its shutdown must not turn a successful respawn into
+   * a failure the caller never asked about. `dispose()` still waits for it, so
+   * a task's record is settled before `close()` resolves.
+   */
+  #retire(worker: ModuleWorker): void {
+    const retiring = worker.dispose().catch(() => undefined)
+    this.#retiring.add(retiring)
+    void retiring.then(() => {
+      this.#retiring.delete(retiring)
+    })
   }
 
   /**

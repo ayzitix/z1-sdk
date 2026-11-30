@@ -23,6 +23,8 @@ import type {
 } from '@z1/node'
 import type { DeclaredPort } from '@z1/module'
 import type {
+  ArtifactPutFileRequest,
+  ArtifactPutFileResult,
   FsListResult,
   FsStatResult,
   HostToWorker,
@@ -80,6 +82,16 @@ interface ModuleContext {
   tools: {
     call(name: string, args: Json): Promise<Json>
     list(): Promise<readonly ToolSchema[]>
+  }
+  /**
+   * The run's blob store, one method: store a file's bytes by content hash.
+   *
+   * A node hands over a file and gets back the digest, the sniffed mime and the
+   * two dimensions, never the bytes again. Gated by the module's `fs.read`
+   * grant, so a module that cannot read a file cannot reach the store at all.
+   */
+  artifacts: {
+    putFile(request: ArtifactPutFileRequest): Promise<ArtifactPutFileResult>
   }
   fs: {
     read(path: string): Promise<string>
@@ -154,6 +166,17 @@ interface ModuleServiceContext {
   tools: {
     call(name: string, args: Json): Promise<Json>
     list(): Promise<readonly ToolSchema[]>
+  }
+  /**
+   * The run's blob store, one method.
+   *
+   * A module hands over a file (or the bytes themselves) and gets back the
+   * content hash, the sniffed mime and the two dimensions; it never receives
+   * the bytes again. Gated by the module's `fs.read` grant, so a module that
+   * cannot read a file cannot reach the store at all.
+   */
+  artifacts: {
+    putFile(request: ArtifactPutFileRequest): Promise<ArtifactPutFileResult>
   }
   approval: { request(request: ApprovalRequest): Promise<ApprovalDecision> }
 }
@@ -525,6 +548,10 @@ function serviceContext(
       call: (name, args) => invoke('tools.call', { name, args }) as Promise<Json>,
       list: () => invoke('tools.list', null) as Promise<readonly ToolSchema[]>,
     },
+    artifacts: {
+      putFile: (request) =>
+        invoke('artifacts.putFile', request) as Promise<ArtifactPutFileResult>,
+    },
     approval: {
       // The approval is run-scoped, so the wrapper carries the ambient runId.
       request: (approvalRequest) =>
@@ -652,6 +679,10 @@ function createContext(
       call: (name, args) =>
         invoke('tools.call', { name, args }) as Promise<Json>,
       list: () => invoke('tools.list', null) as Promise<readonly ToolSchema[]>,
+    },
+    artifacts: {
+      putFile: (request) =>
+        invoke('artifacts.putFile', request) as Promise<ArtifactPutFileResult>,
     },
     fs: {
       read: (path) => invoke('fs.read', { path }) as Promise<string>,
