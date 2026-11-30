@@ -23,7 +23,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, resolve } from 'node:path'
+import { dirname, isAbsolute, resolve } from 'node:path'
 
 import { McpConfigError, messageOf } from './errors.ts'
 
@@ -153,6 +153,69 @@ export interface LoadMcpConfigOptions {
   trustFile?: boolean
 }
 
+export interface ReadMcpDocumentOptions {
+  /** The file: read when `text` is absent, and named in every message either way. */
+  path?: string
+  /** The document itself — the bytes a caller is about to write. */
+  text?: string
+  /** A relative `cwd` resolves here; defaults to the document's own directory. */
+  workspace?: string
+}
+
+/** One validated document, in the shape `z1 mcp add` can act on before writing. */
+export interface McpDocument {
+  /** Absolute when a path was given; `<text>` for a document that has no file yet. */
+  readonly path: string
+  /** Keyed by name, sorted the way {@link loadMcpConfig} sorts them. */
+  readonly servers: ReadonlyMap<string, McpServerSpec>
+  /**
+   * The one-line notes the loader would print for the same document.
+   *
+   * Today that is the absent-file note `z1 mcp add` needs when it is about to
+   * create `~/.config/z1/mcp.json`; the untrusted-workspace line is not here
+   * because it is a fact about two files, not about one document.
+   */
+  readonly warnings: readonly string[]
+}
+
+/**
+ * Validate one `mcp.json` document, without loading a config for a process.
+ *
+ * This exists for exactly one caller shape: a command that is about to **write**
+ * the file (`z1 mcp add`, §F.2). `@z1/hooks` exports `readHooksDocument` for the
+ * same reason — a value that would not pass the loader must never land in a file
+ * the user will then have to debug from a runtime that refuses to start. The
+ * rules are the loader's own (`parseServerDocument`), not a second copy of them,
+ * so a document accepted here is a document {@link loadMcpConfig} accepts.
+ *
+ * Errors are `McpConfigError`, one line, naming the file, the server and the
+ * field; a document that is fine returns the servers plus the loader's notes.
+ */
+export function readMcpDocument(options: ReadMcpDocumentOptions): McpDocument {
+  if (options.path === undefined && options.text === undefined) {
+    throw new McpConfigError('mcp: a document needs a path, or its text')
+  }
+  const path = options.path === undefined ? '<text>' : resolve(options.path)
+  const base = options.workspace ?? (options.path === undefined ? '.' : dirname(path))
+  const workspace = resolve(base)
+  const placement: McpConfigFile = { kind: 'file', path, read: true }
+
+  if (options.text !== undefined) {
+    const servers = parseServerDocument(placement, options.text, workspace)
+    return { path, servers: byName(servers), warnings: [] }
+  }
+  if (!existsSync(path)) {
+    // Not an error: `z1 mcp add` creates the file it validates, and the loader
+    // has always treated an absent file as an empty one.
+    return {
+      path,
+      servers: new Map(),
+      warnings: [`mcp: "${path}" does not exist yet`],
+    }
+  }
+  return { path, servers: byName(readServerFile(placement, workspace)), warnings: [] }
+}
+
 /** `$XDG_CONFIG_HOME/z1/mcp.json`, else `~/.config/z1/mcp.json`. */
 export function mcpUserConfigPath(env: Record<string, string | undefined> = process.env): string {
   const xdg = env['XDG_CONFIG_HOME']?.trim()
@@ -252,11 +315,34 @@ export function interpolateEnv(
 
 // --- reading ---------------------------------------------------------------
 
+/**
+ * One document, read from disk.
+ *
+ * The read is separate from the parse so {@link readMcpDocument} can validate
+ * bytes `z1 mcp add` is about to write with the exact rules a later run will
+ * apply to the file those bytes land in.
+ */
 function readServerFile(file: McpConfigFile, workspace: string): readonly McpServerSpec[] {
   const path = file.path
+  let text: string
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (error) {
+    throw new McpConfigError(`mcp: "${path}" could not be read: ${messageOf(error)}`, { file: path })
+  }
+  return parseServerDocument(file, text, workspace)
+}
+
+/** The document itself: JSON, `schemaVersion`, unknown keys, then every server. */
+function parseServerDocument(
+  placement: McpConfigFile,
+  text: string,
+  workspace: string,
+): readonly McpServerSpec[] {
+  const path = placement.path
   let raw: unknown
   try {
-    raw = JSON.parse(readFileSync(path, 'utf8')) as unknown
+    raw = JSON.parse(text) as unknown
   } catch (error) {
     throw new McpConfigError(`mcp: "${path}" is not valid JSON: ${messageOf(error)}`, { file: path })
   }
@@ -289,7 +375,7 @@ function readServerFile(file: McpConfigFile, workspace: string): readonly McpSer
   }
 
   return Object.entries(serversRaw).map(([name, entry]) =>
-    readServer(file, name, entry, workspace, defaults),
+    readServer(placement, name, entry, workspace, defaults),
   )
 }
 
@@ -416,6 +502,16 @@ function readServer(
     if (!isAbsoluteHttpUrl(url)) {
       throw new McpConfigError(
         `mcp: "${path}": server "${name}".url must be an absolute http or https URL`,
+        { file: path },
+      )
+    }
+    // A fragment is never sent, so a token after `#` is a 401 the user would have
+    // to decode back into a config mistake. Refused at load, where the fix is
+    // written next to the wrong value; §A.5's one line is the whole message.
+    if (new URL(url).hash !== '') {
+      throw new McpConfigError(
+        `mcp: "${path}": server "${name}".url must not carry a fragment; everything from "#" ` +
+          `onwards is never sent to the server`,
         { file: path },
       )
     }

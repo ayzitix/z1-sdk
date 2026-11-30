@@ -34,7 +34,7 @@ import type { ArtifactService, ToolService } from '@z1/runtime'
 
 import { buildCatalog, type McpCatalog, type SkippedTool } from './catalog.ts'
 import type { McpApproval, McpConfig, McpLifecycle, McpServerSpec, McpTimeouts } from './config.ts'
-import { McpError, messageOf } from './errors.ts'
+import { McpConfigError, McpError, messageOf } from './errors.ts'
 import { silentMcpLog, type McpLog } from './log.ts'
 import { mapToolResult } from './result.ts'
 import { createMcpToolService, type McpCallRequest, type McpServiceInput, type McpToolSource } from './service.ts'
@@ -380,7 +380,13 @@ export function createMcpServers(options: McpServersOptions): McpSupervisor {
       entry.state = 'failed'
       entry.session = undefined
       entry.lastError = messageOf(error)
-      fail(entry)
+      // A file mistake is not a crash. An unset `${env:TOKEN}`, a transport this
+      // build refuses or a URL the loader would not have accepted is fixed by
+      // editing `mcp.json`, and a counter that ends at `E_GAVE_UP` "failed 5
+      // times in a row" tells the user their server is broken when their file is.
+      // So the attempt is reported and the budget is not spent: every call
+      // retries, with the one line that names the real fix.
+      if (!isConfigProblem(error)) fail(entry)
       throw error
     }
   }
@@ -697,4 +703,17 @@ function idleFromEnv(env: Record<string, string | undefined>): number {
   const value = Number(raw)
   if (!Number.isFinite(value) || value < 0) return DEFAULT_IDLE_MS
   return Math.trunc(value)
+}
+
+/**
+ * True for a failure that editing the config fixes, so it is not counted.
+ *
+ * The counter behind `E_GAVE_UP` exists for a server that starts and dies; a
+ * missing `${env:NAME}` or a transport this build refuses can never succeed
+ * however many times it is retried, and letting it reach five turns "your token
+ * is not exported" into "your server failed five times in a row".
+ */
+function isConfigProblem(error: unknown): boolean {
+  if (error instanceof McpConfigError) return true
+  return error instanceof McpError && (error.code === 'E_CONFIG' || error.code === 'E_UNSUPPORTED')
 }

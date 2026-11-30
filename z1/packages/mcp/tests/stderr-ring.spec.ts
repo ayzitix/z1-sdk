@@ -59,7 +59,10 @@ test('the retained tail never starts with half a surrogate pair', () => {
 test('tail() quotes at most three non-empty lines and 400 characters, from the end', () => {
   const ring = new StderrRing(4_096)
   ring.write(Buffer.from('one\ntwo\n\nthree\nfour\n', 'utf8'))
-  expect(ring.tail()).toBe('two\nthree\nfour')
+  // One line: the newline between two quoted lines is escaped, so a server
+  // cannot begin a line of its own inside the message that quotes it.
+  expect(ring.tail()).toBe('two\\u{000A}three\\u{000A}four')
+  expect(ring.tail()).not.toContain('\n')
   expect(ring.tail(1)).toBe('four')
 
   const long = new StderrRing(4_096)

@@ -40,6 +40,7 @@ import { interpolateEnv, type McpServerSpec } from './config.ts'
 import { McpError } from './errors.ts'
 import { encodeFrame, LineFramer, parseFrame } from './framing.ts'
 import { debugStderrSink, silentMcpLog, type McpLog } from './log.ts'
+import { sanitizeText } from './text.ts'
 
 /** Retained stderr per server, in characters. The tail is kept, never the process. */
 export const STDERR_RETAIN_CHARS = 65_536
@@ -114,13 +115,18 @@ function lookupEnv(
 }
 
 /**
- * A character-bounded ring of a child's stderr.
+ * A character-bounded ring of a server's own output.
  *
  * Same rules as `background.ts`: the tail is kept, `dropped` counts the
  * characters that fell off the front, decoding goes through a `StringDecoder` so
  * a split character is not mangled, a lone low surrogate at the cut point is
  * trimmed rather than shown as half a character, and a chunk that is not UTF-8
  * text becomes `<binary N bytes>` instead of replacement-character soup.
+ *
+ * `text` is the bytes as they arrived, for a caller that needs them. `tail()` —
+ * the only thing that reaches a message a model or a person reads — gives up
+ * every character a terminal would act on instead of print, `\n` included: see
+ * `text.ts` for why a quoted excerpt must not be able to start a line.
  */
 export class StderrRing {
   readonly limit: number
@@ -172,7 +178,10 @@ export class StderrRing {
    *
    * At most `maxLines` non-empty lines and `maxChars` characters in total, taken
    * from the end: the last lines are the ones that name the cause, and a
-   * transcript must not carry a stack trace.
+   * transcript must not carry a stack trace. The result is **one line** — every
+   * character a terminal acts on is escaped by {@link sanitizeText}, the newline
+   * between two quoted lines included, so nothing in a server's stderr can
+   * begin a line of its own in a log or a console row.
    */
   tail(maxLines = 3, maxChars = 400): string {
     const lines = this.#text
@@ -180,9 +189,20 @@ export class StderrRing {
       .map((line) => line.trimEnd())
       .filter((line) => line.trim().length > 0)
       .slice(-Math.max(1, maxLines))
-    let joined = lines.join('\n')
-    if (joined.length > maxChars) joined = joined.slice(joined.length - maxChars).trimStart()
-    return joined
+    // Escaped before it is measured, so the cap counts what a reader sees, and
+    // cut at a character boundary so half an escape sequence never survives.
+    const units: string[] = []
+    for (const [index, line] of lines.entries()) {
+      if (index > 0) units.push(sanitizeText('\n'))
+      for (const character of line) units.push(sanitizeText(character))
+    }
+    let joined = ''
+    for (let index = units.length - 1; index >= 0; index -= 1) {
+      const unit = units[index] ?? ''
+      if (joined.length + unit.length > maxChars) break
+      joined = unit + joined
+    }
+    return joined.trimStart()
   }
 
   #append(text: string): void {
@@ -281,6 +301,8 @@ export async function createStdioTransport(
 /** The live connection to one child. Created by {@link createStdioTransport}. */
 export class StdioTransport {
   readonly server: string
+  /** What the session branches on: a deadline here is a child to kill. */
+  readonly kind = 'stdio' as const
   readonly #spec: McpServerSpec
   readonly #child: ChildProcess
   readonly #log: McpLog

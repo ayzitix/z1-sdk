@@ -3,9 +3,12 @@
  * errors the model reads.
  *
  * Composed outermost in `beginRun`, so no module, installed tool, `env.keys` or
- * `tool.create` can answer a name starting `mcp.` — which is also why an MCP tool
- * wins a collision with a non-MCP tool: that is only possible for a name
- * literally starting `mcp.`, and no shipped tool uses one (§C.6).
+ * `tool.create` can answer a name shaped `mcp.<server>.<tool>` — which is also
+ * why an MCP tool wins a collision with a non-MCP tool: that is only possible
+ * for a name literally starting `mcp.`, and no shipped tool uses one (§C.6). A
+ * name starting `mcp.` that does **not** parse that way is not MCP's: no
+ * catalog can produce one, so `list()` keeps the inner row and `call()` hands
+ * the name to `inner`.
  *
  * MCP failures are **thrown** from here. `z1.tool.call` catches a throw and the
  * model receives `{ "error": "<message>" }` as a tool result, so the run
@@ -24,12 +27,13 @@
 import { homedir } from 'node:os'
 
 import type { ApprovalRequest, Json, ToolSchema } from '@z1/node'
-import type { ApprovalService, ArtifactService, ToolService } from '@z1/runtime'
+import type { ApprovalService, ArtifactService, ToolMutation, ToolService } from '@z1/runtime'
 
 import { closestToolName, type McpCatalog, type McpToolEntry } from './catalog.ts'
 import { mcpUserConfigPath, type McpApproval, type McpConfig, type McpServerSpec } from './config.ts'
 import { McpError } from './errors.ts'
 import { silentMcpLog, type McpLog } from './log.ts'
+import { sanitizeText } from './text.ts'
 
 /** `mcp.<server>.<tool>`; the tool segment is what the host produced. */
 export const MCP_TOOL_PREFIX = 'mcp.'
@@ -82,27 +86,34 @@ interface ResolvedCall {
   readonly catalog: McpCatalog | undefined
 }
 
+/** A public name already split into the two segments MCP routes on. */
+interface ParsedName {
+  readonly server: string
+  readonly tool: string
+}
+
 /**
  * Wrap a run's tool service with every enabled MCP server.
  *
  * `list()` appends the catalogs in server-name order and drops an inner schema
- * an MCP tool shadows (MCP wins, warned once). `call()` routes only names whose
- * server segment is configured; everything else — including `mcp.foo` with no
- * second segment — goes to `inner` untouched.
+ * an MCP tool shadows (MCP wins, warned once). `call()` routes a name that
+ * parses as `mcp.<server>.<tool>` to the server it names, and hands every other
+ * name — including `mcp.foo` with no second segment — to `inner` untouched,
+ * because no catalog can claim one and `list()` therefore still advertises the
+ * inner row for it. A name that parses is MCP's even when it is a mistake: an
+ * unconfigured server or an unknown tool is an error the model reads, never a
+ * fallback to whatever `inner` might have with that name.
  */
 export function createMcpToolService(input: McpServiceInput, source: McpToolSource): ToolService {
   const log = input.log ?? silentMcpLog
   const userFile = mcpUserConfigPath()
   let warnedShadow = false
 
-  /** The `mcp.<server>.<tool>` decision, or the error the model should read. */
-  async function resolve(name: string): Promise<ResolvedCall> {
-    const parsed = parsePublicName(name)
-    if (parsed === undefined) {
-      throw new McpError('E_UNKNOWN_TOOL', `unknown tool "${name}"; an MCP tool is named mcp.<server>.<tool>`, {
-        tool: name,
-      })
-    }
+  /**
+   * The `mcp.<server>.<tool>` decision for a name `call()` has already parsed,
+   * or the error the model should read.
+   */
+  async function resolve(name: string, parsed: ParsedName): Promise<ResolvedCall> {
     const spec = source.config.servers.get(parsed.server)
     if (spec === undefined) {
       throw new McpError(
@@ -141,10 +152,13 @@ export function createMcpToolService(input: McpServiceInput, source: McpToolSour
     if (entry === undefined) {
       const skipped = catalog.skipped.find((row) => row.publicName === name)
       if (skipped !== undefined) {
+        // Both raw names are the server's own strings and this line is printed
+        // and read by a model, so they are quoted through `sanitizeText`.
         const both =
           skipped.winner === undefined
             ? skipped.reason
-            : `${skipped.reason} (raw names "${skipped.winner}" and "${skipped.raw}")`
+            : `${skipped.reason} (raw names "${sanitizeText(skipped.winner, 64)}" and ` +
+              `"${sanitizeText(skipped.raw, 64)}")`
         throw new McpError(
           'E_NOT_REGISTERED',
           `${name} is not registered on server "${spec.name}": ${both}`,
@@ -173,7 +187,7 @@ export function createMcpToolService(input: McpServiceInput, source: McpToolSour
       reason: approvalReason(resolved),
       preview: {
         server: resolved.server,
-        tool: resolved.raw,
+        tool: sanitizeText(resolved.raw, 120),
         args: previewArgs(args),
       },
     }
@@ -224,9 +238,24 @@ export function createMcpToolService(input: McpServiceInput, source: McpToolSour
       return [...current.filter((schema) => !mcpNames.has(schema.name)), ...mcpSchemas]
     },
 
+    // A name shaped `mcp.<server>.<tool>` is answered by a process z1 does not
+    // control: its tool writes wherever that server's own runtime allows, which
+    // is not something this side can name before the call. `opaque` is the only
+    // honest declaration — a rewind then says "not restorable" instead of
+    // recording a call that changed nothing. Every other name is `inner`'s to
+    // declare, and the split is the same one `call()` makes: a name that parses
+    // is MCP's even when it is a mistake.
+    async mutations(name: string, args: Json): Promise<readonly ToolMutation[]> {
+      if (parsePublicName(name) === undefined) return (await input.inner.mutations?.(name, args)) ?? []
+      return [{ path: '', op: 'opaque' }]
+    },
+
     async call(name: string, args: Json): Promise<Json> {
-      if (!name.startsWith(MCP_TOOL_PREFIX)) return await input.inner.call(name, args)
-      const resolved = await resolve(name)
+      const parsed = parsePublicName(name)
+      // A name no catalog can produce is not MCP's to answer: `list()` advertised
+      // the inner row for it, so the inner tool is the code that has to run.
+      if (parsed === undefined) return await input.inner.call(name, args)
+      const resolved = await resolve(name, parsed)
       await approve(resolved, args)
       return await source.call({
         server: resolved.server,
@@ -244,10 +273,13 @@ export function createMcpToolService(input: McpServiceInput, source: McpToolSour
  * Why a person is being asked, in the words the console shows.
  *
  * The hint is the server's own claim, so the reason quotes it rather than
- * asserting what the tool does.
+ * asserting what the tool does. The raw name is the server's string and this is
+ * an approval surface: a name carrying a terminal escape would rewrite the row
+ * the question is printed in, so it is quoted through `sanitizeText` — the
+ * preview's `tool` field below the same way, because that is the same question.
  */
 function approvalReason(resolved: ResolvedCall): string {
-  const name = `MCP server "${resolved.server}" tool "${resolved.raw}"`
+  const name = `MCP server "${resolved.server}" tool "${sanitizeText(resolved.raw, 64)}"`
   if (resolved.entry === undefined) {
     return `MCP server "${resolved.server}" has not listed its tools in this session`
   }

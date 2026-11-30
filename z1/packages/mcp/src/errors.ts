@@ -45,6 +45,10 @@ export const MCP_ERROR_CODES = [
   'E_FRAME_TOO_LARGE',
   /** HTTP 401/403: no OAuth, no refresh — the token belongs in `headers`. */
   'E_HTTP_AUTH',
+  /** A non-2xx answer this transport cannot read as a reply (a 500, a redirect, a 405). */
+  'E_HTTP_STATUS',
+  /** The request never reached the server: no route, no DNS, a refused connection. */
+  'E_HTTP_REQUEST',
   /** An HTTP response the transport does not understand. */
   'E_HTTP_CONTENT_TYPE',
   /** `404` with a session id, and the re-`initialize` failed too. */
@@ -61,7 +65,13 @@ export const MCP_ERROR_CODES = [
   'E_SPAWN',
   /** A config file could not be read; the runtime refuses to start without it. */
   'E_CONFIG',
-  /** The transport is not implemented yet (`type: "http"` before §B.6 landed). */
+  /**
+   * A spec asked for something this build cannot run.
+   *
+   * No loading path produces this any more: `type` is validated to `stdio` or
+   * `http` and both transports exist. It survives for a hand-built spec, and it
+   * is a *config* failure, so it never spends the give-up budget (§D.3).
+   */
   'E_UNSUPPORTED',
 ] as const
 

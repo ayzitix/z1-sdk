@@ -5,7 +5,9 @@
  * same for any transport — a request takes the next integer id, a response is
  * matched by id, a response with an id nobody asked for is dropped, a request
  * *from* the server is answered or refused — so a transport only has to move
- * bytes.
+ * bytes. `stdio.ts` (a child on three pipes) and `http.ts` (a POST per message)
+ * are the two that exist, and {@link SessionTransport} is the whole surface
+ * between them and this file.
  *
  * Three decisions live here because they are protocol, not transport:
  *
@@ -33,10 +35,12 @@ import type { Json } from '@z1/node'
 import { PROCESS_KILL_GRACE_MS } from '@z1/node-host'
 
 import type { McpServerSpec } from './config.ts'
-import { McpError } from './errors.ts'
+import { McpError, messageOf } from './errors.ts'
 import { MAX_FRAME_BYTES } from './framing.ts'
+import { createHttpTransport } from './http.ts'
 import { silentMcpLog, type McpLog } from './log.ts'
-import { createStdioTransport, type StdioTransport, type TransportExit } from './stdio.ts'
+import { createStdioTransport, type TransportExit } from './stdio.ts'
+import { sanitizeText } from './text.ts'
 
 /** `clientInfo.name` on the wire. */
 export const MCP_CLIENT_NAME = 'z1'
@@ -92,6 +96,43 @@ export interface McpListPage {
   readonly nextCursor: string | undefined
 }
 
+/**
+ * What the session needs from a transport, once for both wires.
+ *
+ * `stdio.ts` and `http.ts` are the two implementations; neither knows about ids,
+ * deadlines or the handshake, and this is the whole surface between them. The
+ * `kind` is the one thing the session branches on, because the deadline means
+ * something different on each: a stdio wait that expired is a child to kill and a
+ * call that may have mutated something, an HTTP wait that expired is a request to
+ * abort on a server that stays up.
+ */
+export interface SessionTransport {
+  readonly server: string
+  readonly kind: 'stdio' | 'http'
+  /** The child's pid, `undefined` for a transport with no process. */
+  readonly pid: number | undefined
+  /** How a child ended; `undefined` for a transport with no child. */
+  readonly exit: TransportExit | undefined
+  /** Bounded diagnostics, for a message or `z1 mcp status --stderr`. */
+  readonly stderr: {
+    readonly text: string
+    readonly dropped: number
+    tail(maxLines?: number, maxChars?: number): string
+  }
+  /**
+   * Move one message.
+   *
+   * `false` (or a resolved `false`) means it never left; a rejection is the
+   * error the caller should read. `signal` is the request's deadline: a
+   * transport that can abandon work must honour it.
+   */
+  send(message: unknown, options?: { readonly signal?: AbortSignal }): boolean | Promise<boolean>
+  /** Stop the connection. Idempotent and never throws. */
+  dispose(): Promise<void>
+  /** The negotiated version, for a transport that announces it on every request. */
+  setProtocolVersion?(version: string): void
+}
+
 export interface McpSessionOptions {
   readonly spec: McpServerSpec
   readonly log?: McpLog
@@ -120,6 +161,8 @@ interface PendingRequest {
   readonly resolve: (value: Json) => void
   readonly reject: (error: Error) => void
   timer?: NodeJS.Timeout
+  /** Aborts the send when the request is answered, abandoned or timed out. */
+  readonly abort: AbortController
 }
 
 /**
@@ -132,7 +175,7 @@ export class McpSession {
   readonly server: string
   readonly #spec: McpServerSpec
   readonly #log: McpLog
-  readonly #transport: StdioTransport
+  readonly #transport: SessionTransport
   readonly #onToolsChanged: (() => void) | undefined
   readonly #onClosed: McpSessionOptions['onClosed']
   readonly #pending = new Map<number, PendingRequest>()
@@ -143,7 +186,7 @@ export class McpSession {
   /** The error every request fails with once the child is gone. */
   #dead: Error | undefined
 
-  private constructor(options: McpSessionOptions, transport: StdioTransport) {
+  private constructor(options: McpSessionOptions, transport: SessionTransport) {
     this.server = options.spec.name
     this.#spec = options.spec
     this.#log = options.log ?? silentMcpLog
@@ -153,35 +196,37 @@ export class McpSession {
   }
 
   /**
-   * Spawn the server and run the handshake.
+   * Open the configured transport and run the handshake.
    *
    * Every failure is an `McpError` whose message a model or a person can act on,
-   * and the child is already gone by the time this rejects.
+   * and the transport is already gone by the time this rejects.
    */
   static async open(options: McpSessionOptions): Promise<McpSession> {
     const spec = options.spec
-    if (spec.type === 'http') {
-      throw new McpError(
-        'E_UNSUPPORTED',
-        `mcp: server "${spec.name}" is an http server; this build speaks stdio only`,
-        { server: spec.name },
-      )
-    }
-
     const holder: { session?: McpSession } = {}
-    const transport = await createStdioTransport({
+    const shared = {
       server: spec.name,
       spec,
       ...(options.log === undefined ? {} : { log: options.log }),
       ...(options.env === undefined ? {} : { env: options.env }),
-      ...(options.platform === undefined ? {} : { platform: options.platform }),
       handlers: {
-        message: (message) => holder.session?.receive(message),
-        overflow: (bytes) => holder.session?.failOverflow(bytes),
-        exit: (exit) => holder.session?.failExit(exit),
-        unparsed: () => {},
+        message: (message: unknown) => holder.session?.receive(message),
       },
-    })
+    }
+
+    const transport: SessionTransport =
+      spec.type === 'http'
+        ? createHttpTransport(shared)
+        : await createStdioTransport({
+            ...shared,
+            ...(options.platform === undefined ? {} : { platform: options.platform }),
+            handlers: {
+              ...shared.handlers,
+              overflow: (bytes: number) => holder.session?.failOverflow(bytes),
+              exit: (exit: TransportExit) => holder.session?.failExit(exit),
+              unparsed: () => {},
+            },
+          })
 
     const session = new McpSession(options, transport)
     holder.session = session
@@ -288,6 +333,7 @@ export class McpSession {
     // Sent only after a successful `initialize` result: a server that errored
     // never sees it, and it carries no id and no params, exactly as in the
     // transcript.
+    this.#transport.setProtocolVersion?.(version)
     this.#notify('notifications/initialized')
     return this.#handshake
   }
@@ -326,18 +372,12 @@ export class McpSession {
   ): Promise<Record<string, Json>> {
     if (this.#closed) throw this.#deadError(`tools/call`, publicName)
     const { id, reply } = this.#start('tools/call', publicName)
-    if (
-      !this.#transport.send({
-        jsonrpc: '2.0',
-        id,
-        method: 'tools/call',
-        params: { name: tool, arguments: args },
-      })
-    ) {
-      const dead = this.#deadError('tools/call', publicName)
-      this.#settle(id, dead)
-      throw dead
-    }
+    this.#post(
+      { jsonrpc: '2.0', id, method: 'tools/call', params: { name: tool, arguments: args } },
+      id,
+      'tools/call',
+      publicName,
+    )
 
     const outcome = await Promise.race([
       reply.then((value) => ({ kind: 'reply' as const, value })),
@@ -345,8 +385,20 @@ export class McpSession {
     ])
     if (outcome.kind === 'reply') return asResult(outcome.value, publicName, this.server)
 
-    // The call may have mutated something, so this transport is not reused. Ask
-    // the server to stop first, and take a late answer if it arrives anyway.
+    // An http call has no child to kill: abort the request, leave the server up,
+    // and let the next call reuse the session.
+    if (this.#transport.kind === 'http') {
+      this.#abandon(id)
+      throw new McpError(
+        'E_CALL_TIMEOUT',
+        `${publicName} timed out after ${String(callMs)} ms; aborted the request to server ` +
+          `"${this.server}", which stays up`,
+        { server: this.server, tool: publicName },
+      )
+    }
+
+    // A stdio call may have mutated something, so this transport is not reused.
+    // Ask the server to stop first, and take a late answer if it arrives anyway.
     this.#transport.send({
       jsonrpc: '2.0',
       method: 'notifications/cancelled',
@@ -364,12 +416,12 @@ export class McpSession {
     ])
     if (late !== undefined && late.ok) {
       // A response inside the grace window cancels the kill.
-      this.#pending.delete(id)
+      this.#abandon(id)
       return asResult(late.value, publicName, this.server)
     }
 
     const tail = this.#stderrTail()
-    this.#pending.delete(id)
+    this.#abandon(id)
     await this.close()
     throw new McpError(
       'E_CALL_TIMEOUT',
@@ -496,13 +548,16 @@ export class McpSession {
 
   #answerServerRequest(id: number, method: string): void {
     if (method === 'ping') {
-      this.#transport.send({ jsonrpc: '2.0', id, result: {} })
+      this.#send({ jsonrpc: '2.0', id, result: {} })
       return
     }
     // `roots/list`, `sampling/createMessage`, `elicitation/create`, anything
-    // else: `capabilities: {}` said we do not have it.
-    this.#log('warn', `mcp.${this.server}: refused a "${method}" request from the server`)
-    this.#transport.send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } })
+    // else: `capabilities: {}` said we do not have it. The method is the
+    // server's own string, so it is quoted through `sanitizeText`: a name with
+    // a newline in it must not start a second log line.
+    const name = sanitizeText(method, 64)
+    this.#log('warn', `mcp.${this.server}: refused a "${name}" request from the server`)
+    this.#send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } })
   }
 
   #handleNotification(method: string): void {
@@ -513,11 +568,81 @@ export class McpSession {
     }
     // Logging, progress, resources and prompts are not surfaced by this item:
     // logged and dropped, never answered.
-    this.#log('debug', `mcp.${this.server}: ignored "${method}"`)
+    this.#log('debug', `mcp.${this.server}: ignored "${sanitizeText(method, 64)}"`)
   }
 
   #notify(method: string): void {
-    this.#transport.send({ jsonrpc: '2.0', method })
+    this.#send({ jsonrpc: '2.0', method })
+  }
+
+  /**
+   * Send one message that no deadline is waiting on.
+   *
+   * A notification has no reply, so a transport that refuses it costs a debug
+   * line and nothing else — and an http rejection is handled here rather than
+   * surfacing as an unhandled rejection in the host's process.
+   */
+  #send(message: Record<string, Json>): void {
+    let sent: boolean | Promise<boolean>
+    try {
+      sent = this.#transport.send(message)
+    } catch (error) {
+      this.#log('debug', `mcp.${this.server}: ${sanitizeText(messageOf(error), 200)}`)
+      return
+    }
+    const failed = (): void => {
+      this.#log('debug', `mcp.${this.server}: a message that needs no answer could not be sent`)
+    }
+    if (typeof sent === 'boolean') {
+      if (!sent) failed()
+      return
+    }
+    void sent.then((ok) => {
+      if (!ok) failed()
+    }, failed)
+  }
+
+  /**
+   * Send one request.
+   *
+   * The pending table already holds the promise, so a transport that refuses the
+   * message settles it here instead of returning a `false` nobody checks. An
+   * http rejection carries the error the caller should read — a `500`, a `401`,
+   * an expired session — and the last of those also ends the connection, because
+   * a session id the server has forgotten cannot serve the next request.
+   */
+  #post(message: Record<string, Json>, id: number, method: string, publicName?: string): void {
+    const signal = this.#pending.get(id)?.abort.signal
+    let sent: boolean | Promise<boolean>
+    try {
+      sent = this.#transport.send(message, signal === undefined ? {} : { signal })
+    } catch (error) {
+      this.#failed(error, id, method, publicName)
+      return
+    }
+    if (typeof sent === 'boolean') {
+      if (!sent) this.#settle(id, this.#deadError(method, publicName))
+      return
+    }
+    void sent.then(
+      (ok) => {
+        if (!ok) this.#settle(id, this.#deadError(method, publicName))
+      },
+      (error: unknown) => {
+        this.#failed(error, id, method, publicName)
+      },
+    )
+  }
+
+  #failed(error: unknown, id: number, method: string, publicName?: string): void {
+    const failure = error instanceof Error ? error : this.#deadError(method, publicName)
+    this.#settle(id, failure)
+    if (failure instanceof McpError && failure.code === 'E_SESSION_EXPIRED') {
+      // Nothing else can be sent on a session the server no longer knows; ending
+      // it here means the supervisor's next call starts a fresh handshake.
+      this.#dead ??= failure
+      void this.close()
+    }
   }
 
   /**
@@ -543,6 +668,7 @@ export class McpSession {
       id,
       resolve,
       reject,
+      abort: new AbortController(),
       ...(publicName === undefined ? {} : { publicName }),
     }
     this.#pending.set(id, entry)
@@ -565,11 +691,7 @@ export class McpSession {
       }, timeoutMs)
       entry.timer.unref?.()
     }
-    if (!this.#transport.send({ jsonrpc: '2.0', id, method, params })) {
-      const dead = this.#deadError(method)
-      this.#settle(id, dead)
-      throw dead
-    }
+    this.#post({ jsonrpc: '2.0', id, method, params }, id, method)
     const result = await reply
     return isRecord(result) ? result : {}
   }
@@ -580,17 +702,16 @@ export class McpSession {
     if (pending === undefined) return
     if (pending.kind === 'initialize') {
       const tail = this.#stderrTail()
-      this.#pending.delete(id)
+      this.#abandon(id)
       pending.reject(
         new McpError(
           'E_INIT_TIMEOUT',
           `mcp: server "${this.server}" did not answer initialize within ${String(timeoutMs)} ms; ` +
-            `killed it (SIGTERM, then SIGKILL after ${String(PROCESS_KILL_GRACE_MS)} ms).` +
-            `${tail === '' ? '' : ` stderr: ${tail}`}`,
+            `${this.#stopPhrase()}.${tail === '' ? '' : ` stderr: ${tail}`}`,
           { server: this.server },
         ),
       )
-      // §B.5: the child is killed, so a retry starts from a clean process.
+      // §B.5: the connection is not reused, so a retry starts from a clean one.
       void this.close()
       return
     }
@@ -599,10 +720,16 @@ export class McpSession {
       new McpError(
         'E_LIST_TIMEOUT',
         `mcp: server "${this.server}" did not answer ${pending.method} within ${String(timeoutMs)} ms; ` +
-          `the server is still running`,
+          `${this.#transport.kind === 'http' ? 'aborted the request' : 'the server is still running'}`,
         { server: this.server },
       ),
     )
+  }
+
+  /** What the deadline did, which is not the same thing on both wires. */
+  #stopPhrase(): string {
+    if (this.#transport.kind === 'http') return 'aborted the request'
+    return `killed it (SIGTERM, then SIGKILL after ${String(PROCESS_KILL_GRACE_MS)} ms)`
   }
 
   #settle(id: number, error?: Error, value?: Json): void {
@@ -610,8 +737,18 @@ export class McpSession {
     if (pending === undefined) return
     this.#pending.delete(id)
     if (pending.timer !== undefined) clearTimeout(pending.timer)
+    pending.abort.abort()
     if (error !== undefined) pending.reject(error)
     else pending.resolve(value ?? null)
+  }
+
+  /** Drop one pending request without an answer, and stop its send. */
+  #abandon(id: number): void {
+    const pending = this.#pending.get(id)
+    this.#pending.delete(id)
+    if (pending === undefined) return
+    if (pending.timer !== undefined) clearTimeout(pending.timer)
+    pending.abort.abort()
   }
 
   #failAll(error: Error): void {
@@ -619,6 +756,7 @@ export class McpSession {
     this.#pending.clear()
     for (const entry of entries) {
       if (entry.timer !== undefined) clearTimeout(entry.timer)
+      entry.abort.abort()
       entry.reject(this.#perExit(entry, error))
     }
   }
@@ -642,7 +780,10 @@ export class McpSession {
   /** A JSON-RPC error reply, dressed for the method that asked. */
   #rpcError(pending: PendingRequest, error: unknown): McpError {
     const record = isRecord(error) ? error : {}
-    const detail = typeof record['message'] === 'string' ? record['message'] : 'no message'
+    // The server's own sentence, and the model reads it: one line, bounded, and
+    // not able to rewrite the terminal the console prints it in.
+    const detail =
+      typeof record['message'] === 'string' ? sanitizeText(record['message'], 400) : 'no message'
     const code = typeof record['code'] === 'number' ? record['code'] : 'unknown code'
     if (pending.kind === 'initialize') {
       return new McpError(

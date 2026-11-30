@@ -15,6 +15,8 @@
 
 import type { Json } from '@z1/node'
 
+import { sanitizeText } from './text.ts'
+
 export type McpLogLevel = 'debug' | 'info' | 'warn' | 'error'
 
 export type McpLog = (level: McpLogLevel, message: string, data?: Json) => void
@@ -33,6 +35,11 @@ export const stderrMcpLog: McpLog = (level, message, data) => {
  *
  * Returns a line sink or `undefined`, so the transport does nothing at all when
  * the switch is off — a debug mirror is not a formatter that runs and discards.
+ *
+ * Each line is sanitised on the way out. This is the boundary where a server's
+ * bytes become a line z1 wrote: mirrored verbatim, a `\x1b]0;` in the middle of
+ * one becomes a window-title change on the user's terminal, and a mirrored line
+ * reading `z1: [warn] …` is indistinguishable from a warning this host emitted.
  */
 export function debugStderrSink(
   server: string,
@@ -44,6 +51,6 @@ export function debugStderrSink(
   const target = log ?? stderrMcpLog
   return (line: string) => {
     if (line.trim() === '') return
-    target('debug', `mcp.${server}: ${line}`)
+    target('debug', `mcp.${server}: ${sanitizeText(line)}`)
   }
 }

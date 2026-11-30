@@ -35,6 +35,7 @@ export {
   loadMcpConfig,
   mcpUserConfigPath,
   mcpWorkspaceConfigPath,
+  readMcpDocument,
   resolvePath,
 } from './config.ts'
 export type {
@@ -42,9 +43,11 @@ export type {
   McpApproval,
   McpConfig,
   McpConfigFile,
+  McpDocument,
   McpLifecycle,
   McpServerSpec,
   McpTimeouts,
+  ReadMcpDocumentOptions,
 } from './config.ts'
 
 export { MAX_FRAME_BYTES, LineFramer, encodeFrame, parseFrame } from './framing.ts'
@@ -70,7 +73,20 @@ export {
   SUPPORTED_PROTOCOL_VERSIONS,
   McpSession,
 } from './session.ts'
-export type { McpHandshake, McpListPage, McpSessionOptions } from './session.ts'
+export type { McpHandshake, McpListPage, McpSessionOptions, SessionTransport } from './session.ts'
+
+export {
+  HTTP_DELETE_TIMEOUT_MS,
+  HTTP_DIAGNOSTIC_CHARS,
+  MCP_PROTOCOL_VERSION_HEADER,
+  MCP_SESSION_ID_HEADER,
+  HttpTransport,
+  SseFramer,
+  createHttpTransport,
+} from './http.ts'
+export type { HttpSendOptions, HttpTransportOptions } from './http.ts'
+
+export { sanitizeText } from './text.ts'
 
 export {
   MAX_DESCRIPTION_CHARS,
