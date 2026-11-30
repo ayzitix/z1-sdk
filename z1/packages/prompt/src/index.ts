@@ -7,10 +7,24 @@ import type { PromptSection, PromptVars, StackOptions, StackResult } from './typ
  * Bumped whenever the default text or the stack semantics change, so a stored
  * prompt hash can be tied to the version that produced it.
  *
+ * 15: `core.editing`'s checkpoint bullet names no tool: it says a change made
+ * with a file tool is checkpointed and a change made by running a command is
+ * recorded but cannot be restored, so a read-only or planner run is no longer
+ * told about five tools it cannot call. `core.loop`'s step 3 asks for the task
+ * shape `plan.write` accepts — a `title` that ends in a check, the file or
+ * command in `note`, the order in `dependsOn` — instead of a plan with a `risk`
+ * field the tool has no room for, which a model that followed the sentence
+ * literally got as a schema error.
+ *
+ * 14: `core.loop` gains one `whenExposed` bullet telling the model to read an
+ * attached image with `image.read` instead of reasoning about its path or its
+ * name. A run without that tool reads exactly what it read under 13.
+ *
  * 13: `core.editing` gains a conditional bullet about the `diagnostics:` lines a
- * tool result may now end with. It is `whenExposed`, like the `plan.write`
- * bullet, so a run that cannot see `lsp.diagnostics` reads exactly what it read
- * under 12.
+ * tool result may now end with, and `core.loop` gains one that sends a command
+ * which does not exit to `background.start`. Both are `whenExposed`, like the
+ * `plan.write` bullet, so a run that exposes neither tool reads exactly what it
+ * read under 12.
  *
  * 12: `core.editing` gains one true sentence about checkpoints: every `write`,
  * `edit`, `apply_patch`, `mkdir` and `move` is checkpointed and the user undoes
@@ -47,7 +61,7 @@ import type { PromptSection, PromptVars, StackOptions, StackResult } from './typ
  * step. A run suspended under 5 resumes into a different system prompt, which
  * is what the version exists to make visible.
  */
-export const PROMPT_VERSION = '13'
+export const PROMPT_VERSION = '15'
 
 export interface BuildPromptOptions {
   /** Role delta appended after the core. Defaults to `coder`. */

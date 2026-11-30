@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ModuleStore, type ModuleManifest } from '@z1/module'
@@ -69,6 +69,52 @@ describe('tool-service composition', () => {
     const { log } = recorder()
     const tools = composeToolService([member('com.a', '1.0.0', ['read'])], log)
     expect(await tools.call('read', {})).toEqual({ by: 'com.a', name: 'read', args: {} })
+  })
+
+  test('mutations route to the member that owns the name', async () => {
+    const { log } = recorder()
+    const declaring: ToolService = {
+      async list() {
+        return [schema('write')]
+      },
+      async call(name: string, args: Json) {
+        return { by: 'com.a', name, args }
+      },
+      async mutations(name: string, args: Json) {
+        if (name !== 'write') return []
+        const path = String((args as Record<string, Json>)['path'] ?? '')
+        return [{ path, op: 'write' as const }]
+      },
+    }
+    const silent: ToolService = {
+      async list() {
+        return [schema('web.search')]
+      },
+      async call(name: string, args: Json) {
+        return { by: 'com.b', name, args }
+      },
+    }
+    const tools = composeToolService(
+      [
+        member('com.a', '1.0.0', ['write'], { tools: declaring }),
+        member('com.b', '1.0.0', ['web.search'], { tools: silent }),
+      ],
+      log,
+    )
+
+    expect(await tools.mutations?.('write', { path: 'src/a.ts' })).toEqual([
+      { path: 'src/a.ts', op: 'write' },
+    ])
+    // The second member declares nothing, and neither does a name no member
+    // owns: the composite repeats the owner's answer instead of inventing one.
+    expect(await tools.mutations?.('web.search', { q: 'z1' })).toEqual([])
+    expect(await tools.mutations?.('nobody', {})).toEqual([])
+  })
+
+  test('a composite of members that declare nothing declares nothing', () => {
+    const { log } = recorder()
+    const tools = composeToolService([member('com.a', '1.0.0', ['read'])], log)
+    expect(tools.mutations).toBeUndefined()
   })
 
   test('an unknown name throws the tools-shaped error', async () => {
@@ -177,17 +223,50 @@ function toolsModule(id: string, names: readonly string[]): string {
 `
 }
 
-async function makeRuntime(modulesPath: string): Promise<Runtime> {
+/**
+ * A host-mode tools service whose `write` declares the path it changes, the way
+ * `z1-tools` does, and writes it through the workspace it was started with.
+ */
+function writeToolsModule(): string {
+  return `import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+export const services = {
+  tools(context) {
+    return {
+      async list() {
+        return [${JSON.stringify(schema('write'))}]
+      },
+      async mutations(name, args) {
+        if (name !== 'write') return []
+        return [{ path: String(args.path ?? ''), op: 'write' }]
+      },
+      async call(name, args) {
+        const path = String(args.path ?? '')
+        await writeFile(join(context.workspace, path), String(args.content ?? ''), 'utf8')
+        return 'wrote ' + path
+      },
+    }
+  },
+}
+`
+}
+
+async function makeRuntime(
+  modulesPath: string,
+  options: { workspace?: string; env?: Record<string, string | undefined> } = {},
+): Promise<Runtime> {
+  const workspace = options.workspace ?? root
   const runtime = await createRuntime(
     loadRuntimeConfig({
-      cwd: root,
+      cwd: workspace,
       // This suite pins how module tools compose, not the host decorators: with
       // `tool.create` or installed tools on by default they would add a name to
       // every assertion here and stand between the run and the module instance.
-      env: { Z1_TOOL_CREATOR: '0', Z1_INSTALLED_TOOLS: '0' },
+      env: { Z1_TOOL_CREATOR: '0', Z1_INSTALLED_TOOLS: '0', ...options.env },
       overrides: {
         dbPath: join(root, `runs-${randomUUID()}.db`),
-        graphsPath: join(root, 'graphs'),
+        graphsPath: join(workspace, 'graphs'),
         modulesPath,
         useServiceModules: true,
       },
@@ -235,6 +314,72 @@ describe('tool composition in a run', () => {
       expect(written.join('')).toContain(
         'service tools composed from com.example.fs-tools@1.0.0, com.example.web-tools@0.1.0',
       )
+    } finally {
+      await handle.dispose()
+    }
+  })
+
+  /**
+   * The shipped shape: two tools providers become one composite, under the lsp,
+   * `env.keys`, MCP and checkpoint decorators. Dropping the declaration here makes
+   * the composite promise to change nothing: the decorator above sees no paths,
+   * the store is never created, and no rewind history exists.
+   */
+  test('two tools providers checkpoint an allowed write through the composite', async () => {
+    const workspace = join(root, 'store-composed-checkpoints')
+    const source = 'export const value = 1\n'
+    await mkdir(join(workspace, 'src'), { recursive: true })
+    await writeFile(join(workspace, 'src', 'a.ts'), source, 'utf8')
+    const modulesPath = join(workspace, 'modules')
+    await install(modulesPath, {
+      id: 'com.example.fs-tools',
+      version: '1.0.0',
+      services: [{ id: 'tools', kind: 'tools', trusted: true }],
+      code: writeToolsModule(),
+    })
+    await install(modulesPath, {
+      id: 'com.example.web-tools',
+      version: '0.1.0',
+      services: [{ id: 'tools', kind: 'tools', trusted: true }],
+      code: toolsModule('com.example.web-tools', ['web.search']),
+    })
+
+    const runtime = await makeRuntime(modulesPath, {
+      workspace,
+      env: { Z1_CHECKPOINT_KEY: join(root, 'composed-checkpoint.key') },
+    })
+    const handle = await runtime.beginRun({
+      runId: 'run_composed',
+      approval: { request: async () => 'allowed-once' },
+    })
+    try {
+      expect(
+        await handle.services.tools.call('write', { path: 'src/a.ts', content: 'changed\n' }),
+      ).toBe('wrote src/a.ts')
+
+      const store = join(workspace, '.z1', 'checkpoints')
+      const index = JSON.parse(await readFile(join(store, 'index.json'), 'utf8')) as {
+        entries?: Record<string, unknown>[]
+      }
+      expect(index.entries).toHaveLength(1)
+      expect(index.entries?.[0]).toMatchObject({
+        tool: 'write',
+        session: 'local',
+        runId: 'run_composed',
+        state: 'committed',
+        files: 1,
+        paths: ['src/a.ts'],
+      })
+
+      // The bytes from before the call: a capture taken after dispatch would
+      // hold `changed\n`, and a dropped declaration would hold no store at all.
+      const manifest = JSON.parse(await readFile(join(store, 'local', '1', 'manifest.json'), 'utf8')) as {
+        files?: Record<string, unknown>[]
+      }
+      const blob = String(manifest.files?.[0]?.['blob'] ?? '')
+      expect(blob).not.toBe('')
+      expect(await readFile(join(store, 'blobs', blob.slice(0, 2), blob), 'utf8')).toBe(source)
+      expect(await readFile(join(workspace, 'src', 'a.ts'), 'utf8')).toBe('changed\n')
     } finally {
       await handle.dispose()
     }

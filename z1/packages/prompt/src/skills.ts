@@ -22,7 +22,10 @@ export const SKILL_DESCRIPTION_WIDTH = 160
 /** Stage 3 width, used only when the wide list is over the budget. */
 export const SKILL_DESCRIPTION_WIDTH_TIGHT = 60
 
-/** Stage 4: how many names survive, in sort order. */
+/**
+ * Stage 4 ceiling: the most names the prompt lists, in sort order. The budget
+ * can keep fewer — a name may be 64 characters — but never more.
+ */
 export const SKILL_NAME_STAGE_LIMIT = 250
 
 /**
@@ -80,51 +83,92 @@ function namesBullet(count: number): string {
   return `- Only names are listed this turn because there are ${String(count)} skills; \`z1 skills show <name>\` prints a description.`
 }
 
-type Stage = 'wide' | 'tight' | 'names' | 'names-limited'
+/**
+ * How this turn's list was cut: a full description, a tight one, or the name
+ * alone. `listHead` states the cut for the two clipped stages.
+ */
+type Cut = 'wide' | 'tight' | 'names'
 
-function render(sorted: readonly SkillLine[], stage: Stage): string {
+/**
+ * Everything above the first listed skill: the heading, the bullet that says
+ * how the list was cut this turn, and the opening tag.
+ */
+function listHead(cut: Cut, count: number): string[] {
   const lines: string[] = [...HEAD_LINES]
-  if (stage === 'tight') lines.push(tightBullet(sorted.length))
-  if (stage === 'names' || stage === 'names-limited') lines.push(namesBullet(sorted.length))
+  if (cut === 'tight') lines.push(tightBullet(count))
+  if (cut === 'names') lines.push(namesBullet(count))
   lines.push('', '<available_skills>')
+  return lines
+}
 
-  if (stage === 'names-limited') {
-    const kept = sorted.slice(0, SKILL_NAME_STAGE_LIMIT)
-    for (const skill of kept) lines.push(`- ${skill.name}`)
-    const rest = sorted.length - kept.length
-    lines.push(`- (+${String(rest)} more skills; z1 skills list shows all)`)
-  } else if (stage === 'names') {
-    for (const skill of sorted) lines.push(`- ${skill.name}`)
-  } else {
-    const width =
-      stage === 'tight' ? SKILL_DESCRIPTION_WIDTH_TIGHT : SKILL_DESCRIPTION_WIDTH
-    for (const skill of sorted) {
-      lines.push(`- ${skill.name}: ${clipSkillDescription(collapse(skill.description), width)}`)
-    }
+function renderDescriptions(sorted: readonly SkillLine[], cut: 'wide' | 'tight'): string {
+  const lines = listHead(cut, sorted.length)
+  const width =
+    cut === 'tight' ? SKILL_DESCRIPTION_WIDTH_TIGHT : SKILL_DESCRIPTION_WIDTH
+  for (const skill of sorted) {
+    lines.push(`- ${skill.name}: ${clipSkillDescription(collapse(skill.description), width)}`)
   }
-
   lines.push('</available_skills>')
   return lines.join('\n')
 }
 
 /**
+ * The names rung: `count` names, then a line saying how many were left out.
+ *
+ * That line is what keeps a clipped list honest — the first names must not read
+ * as the whole install — so it is part of the text the budget is measured
+ * against. It is dropped only when nothing was cut: `(+0 more skills)` states
+ * nothing.
+ */
+function renderNames(sorted: readonly SkillLine[], count: number): string {
+  const lines = listHead('names', sorted.length)
+  for (const skill of sorted.slice(0, count)) lines.push(`- ${skill.name}`)
+  const rest = sorted.length - count
+  if (rest > 0) lines.push(`- (+${String(rest)} more skills; z1 skills list shows all)`)
+  lines.push('</available_skills>')
+  return lines.join('\n')
+}
+
+/**
+ * The largest number of names whose rendered section fits the budget, at most
+ * `SKILL_NAME_STAGE_LIMIT`.
+ *
+ * The cap bounded the count, not the text: a name may be 64 characters
+ * (`MAX_SKILL_NAME_LENGTH` in `@z1/skills`), so 250 of them is 17 672
+ * characters, and the rung meant to be the floor overflowed. `stackSections`
+ * then dropped the optional section while `createSkillSurface` still exposed
+ * `skill.load` — the tool with no list of what to load. Counting down from the
+ * cap keeps the section inside the budget at every name length.
+ */
+function fittedNames(sorted: readonly SkillLine[]): string {
+  for (let count = Math.min(sorted.length, SKILL_NAME_STAGE_LIMIT); count >= 0; count -= 1) {
+    const text = renderNames(sorted, count)
+    if (text.length <= SKILLS_SECTION_CHAR_BUDGET) return text
+  }
+  // Unreachable while the head alone fits the budget. A section that names no
+  // skill still tells the model how many exist, which beats vanishing.
+  return renderNames(sorted, 0)
+}
+
+/**
  * The section text for `skills`, in four stages that degrade in one direction:
- * full descriptions, 60-character descriptions, names only, and finally the
- * first 250 names plus a count. The first stage that fits the budget wins, so
- * the prompt hash is stable for a stable install. An empty list yields `''`:
- * a turn with no skills must not carry a heading with nothing under it.
+ * full descriptions, 60-character descriptions, names only, and finally as many
+ * names as fit — up to `SKILL_NAME_STAGE_LIMIT` — plus a count of the rest. The
+ * first stage that fits the budget wins, so the prompt hash is stable for a
+ * stable install. An empty list yields `''`: a turn with no skills must not
+ * carry a heading with nothing under it.
  */
 export function skillsSectionText(skills: readonly SkillLine[]): string {
   if (skills.length === 0) return ''
   const sorted = [...skills].sort(compareNames)
 
-  const wide = render(sorted, 'wide')
+  const wide = renderDescriptions(sorted, 'wide')
   if (wide.length <= SKILLS_SECTION_CHAR_BUDGET) return wide
-  const tight = render(sorted, 'tight')
+  const tight = renderDescriptions(sorted, 'tight')
   if (tight.length <= SKILLS_SECTION_CHAR_BUDGET) return tight
-  const names = render(sorted, 'names')
+  const names = renderNames(sorted, sorted.length)
   if (names.length <= SKILLS_SECTION_CHAR_BUDGET) return names
-  return render(sorted, 'names-limited')
+  return fittedNames(sorted)
 }
 
 /**

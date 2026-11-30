@@ -12,7 +12,7 @@
 
 import type { Json, ToolSchema } from '@z1/node'
 import type { ModuleServiceLog } from '@z1/node-host'
-import type { ToolService } from '@z1/runtime'
+import type { ToolMutation, ToolService } from '@z1/runtime'
 
 /** One module's contribution to the composite. */
 export interface ToolServiceMember {
@@ -39,6 +39,12 @@ function errorMessage(error: unknown): string {
  * run in which every member fails propagates the first error. The table then
  * keeps the last good inventory, so `call()` still answers until a later
  * `list()` succeeds again.
+ *
+ * `mutations` is the owning member's declaration, never the composite's: a name
+ * is answered by exactly the member `call()` would reach, and a member that
+ * declares nothing answers nothing. The composite keeps the declaration
+ * optional exactly like the interface it implements — an invention here would be
+ * a second rule the checkpoint layer could disagree with.
  */
 export function composeToolService(
   members: readonly ToolServiceMember[],
@@ -102,10 +108,31 @@ export function composeToolService(
     return routing
   }
 
+  /**
+   * The declaration for `name`, asked of the member `call()` would reach.
+   *
+   * A member that cannot answer declares nothing, and so does a name no member
+   * owns — `call()` is about to reject that one anyway, so an inventory question
+   * must not become a failure of its own.
+   */
+  async function mergedMutations(name: string, args: Json): Promise<readonly ToolMutation[]> {
+    const owners = await ensureRouting()
+    const owner = owners?.get(name)
+    if (owner === undefined) return []
+    return (await owner.instance.mutations?.(name, args)) ?? []
+  }
+
+  const declaresMutations = members.some((member) => member.instance.mutations !== undefined)
+
   return {
     async list(): Promise<readonly ToolSchema[]> {
       return await mergedList()
     },
+
+    // A composite of services that declare nothing stays undeclared: an absent
+    // declaration is a fact, while an empty one is a claim about paths that no
+    // member made.
+    ...(declaresMutations ? { mutations: mergedMutations } : {}),
 
     async call(name: string, args: Json): Promise<Json> {
       const owners = await ensureRouting()

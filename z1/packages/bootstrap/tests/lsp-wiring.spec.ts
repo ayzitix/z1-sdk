@@ -94,7 +94,17 @@ test('20 · two runs see one tool and one child, and only close() stops it', asy
 	runtime = await createRuntime(
 		loadRuntimeConfig({
 			cwd: root,
-			env: {},
+			// A workspace's own `typescript` runs its top level, so the checker loads
+			// it only for a directory whose person said yes: this fixture is that
+			// person, and the record it writes stays inside the fixture. The deadline
+			// is the one `packages/lsp/tests/helpers.ts` uses for the same reason —
+			// this suite runs beside every other package's, and a first check that
+			// loses a CPU race must not take the timeout path.
+			env: {
+				Z1_TRUST_CONFIG: '1',
+				Z1_TRUST_FILE: join(root, 'trust.json'),
+				Z1_LSP_TIMEOUT_MS: '30000',
+			},
 			overrides: {
 				dbPath: join(root, 'runs.db'),
 				graphsPath: join(root, 'graphs'),

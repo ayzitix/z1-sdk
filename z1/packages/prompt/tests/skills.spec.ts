@@ -201,6 +201,45 @@ describe('core.skills', () => {
     expect(nineText.split('\n').at(-2)).toBe('- (+650 more skills; z1 skills list shows all)')
   })
 
+  test('three hundred 64-character names keep the section inside the budget, with a remainder', () => {
+    // The widest list an install can produce: 300 names at the 64-character
+    // ceiling. A rung capped only by name count renders 250 of them, 17 672
+    // characters, and the stack then drops the section the tool depends on.
+    const nameLength = 64
+    const name = (index: number): string => {
+      const prefix = `skill-${String(index).padStart(3, '0')}-`
+      return prefix + 'x'.repeat(nameLength - prefix.length)
+    }
+    const skills = Array.from({ length: 300 }, (_, index) =>
+      one(name(index), `${'d'.repeat(200)}.`),
+    )
+
+    expect(skillsSection(skills)).toBeDefined()
+
+    const text = skillsSectionText(skills)
+    expect(text).toContain('## Skills')
+    expect(text.length).toBeLessThanOrEqual(SKILLS_SECTION_CHAR_BUDGET)
+
+    const listed = text.split('\n').filter((line) => line.startsWith('- skill-'))
+    expect(listed.length).toBeGreaterThan(0)
+    expect(listed.length).toBeLessThan(300)
+    expect(listed).toEqual(
+      Array.from({ length: listed.length }, (_, index) => `- ${name(index)}`),
+    )
+
+    const rest = 300 - listed.length
+    expect(text).toContain(`- (+${String(rest)} more skills; z1 skills list shows all)`)
+    expect(text).not.toContain('(+0 more skills')
+
+    // 75 names is far below the 250 cap, so the count stopped on the budget:
+    // one more name line would not have fit.
+    expect(text.length + nameLength + 3 - 1).toBeGreaterThan(SKILLS_SECTION_CHAR_BUDGET)
+
+    const prompt = buildPrompt({ skills })
+    expect(prompt.sections.some((entry) => entry.id === SKILLS_SECTION_ID)).toBe(true)
+    expect(prompt.text).toContain('## Skills')
+  })
+
   test('skillsSection is an optional core section at 33, between two required ones', () => {
     const section = skillsSection([one('one', 'One skill.')])
     expect(section).toMatchObject({
@@ -217,8 +256,8 @@ describe('core.skills', () => {
     expect(DEFAULT_SECTIONS.some((entry) => entry.id === SKILLS_SECTION_ID)).toBe(false)
   })
 
-  test('PROMPT_VERSION is 13 and the default prompt is unchanged by the new section', () => {
-    expect(PROMPT_VERSION).toBe('13')
+  test('PROMPT_VERSION is 15 and the default prompt is unchanged by the new section', () => {
+    expect(PROMPT_VERSION).toBe('15')
     const snapshot = readFileSync(new URL('./__snapshots__/default.txt', import.meta.url), 'utf8')
     expect(buildPrompt().text).toBe(snapshot)
     expect(buildPrompt().text).not.toContain('## Skills')

@@ -28,6 +28,34 @@ const CORE_HEADINGS = [
   '## Output',
 ]
 
+/**
+ * Tool names a core bullet may name. The guard rule is checked mechanically, so
+ * a run that lacks one of them reads `whenExposed`'s conditional and never an
+ * order to call it.
+ */
+const TOOL_NAMES = [
+  'read',
+  'write',
+  'edit',
+  'apply_patch',
+  'mkdir',
+  'move',
+  'shell',
+  'grep',
+  'glob',
+  'list',
+  'tree',
+  'stat',
+  'subagent',
+  'plan.write',
+  'task.update',
+  'skill.load',
+  'image.read',
+  'background.start',
+  'background.output',
+  'lsp.diagnostics',
+]
+
 const snapshot = readFileSync(new URL('./__snapshots__/default.txt', import.meta.url), 'utf8')
 
 describe('DEFAULT_SECTIONS', () => {
@@ -97,6 +125,34 @@ describe('DEFAULT_SECTIONS', () => {
     const extra = section('context.env', 'context', 0, 'policy: {{policy}}, port: {{port}}')
     const { text } = buildPrompt({ vars: { policy: 'ask', port: 'out' }, sections: [extra] })
     expect(text).toContain('policy: ask, port: out')
+  })
+})
+
+describe('core.editing', () => {
+  const body = DEFAULT_SECTIONS.find((entry) => entry.id === 'core.editing')?.body ?? ''
+  const bullets = body.split('\n').filter((line) => line.startsWith('- '))
+
+  test('names a tool only inside the bullet conditional on it', () => {
+    // The planner and the reviewer role have no write tool, and a subagent's
+    // prompt is this core plus a short tool list: an editing bullet that names
+    // a tool unconditionally orders a call the run cannot make.
+    expect(bullets.length).toBeGreaterThan(0)
+    for (const bullet of bullets) {
+      for (const tool of TOOL_NAMES) {
+        if (!bullet.includes(`\`${tool}\``)) continue
+        expect(bullet).toContain(`If \`${tool}\` is among the tools this run exposes`)
+      }
+    }
+  })
+
+  test('the checkpoint bullet names no tool, so a read-only run reads no call it cannot make', () => {
+    const bullet = bullets.find((line) => line.includes('checkpointed')) ?? ''
+    expect(bullet).not.toBe('')
+    expect(bullet).toContain('`z1 rewind`')
+    expect(bullet).toContain('cannot be restored')
+    for (const tool of ['read', 'write', 'edit', 'apply_patch', 'mkdir', 'move', 'shell']) {
+      expect(bullet).not.toContain(`\`${tool}\``)
+    }
   })
 })
 
@@ -182,7 +238,7 @@ describe('buildPrompt', () => {
     const two = buildPrompt({ role: 'reviewer' })
     expect(one.hash).toBe(two.hash)
     expect(one.text).toBe(two.text)
-    expect(PROMPT_VERSION).toBe('13')
+    expect(PROMPT_VERSION).toBe('15')
   })
 
   test('matches the committed default snapshot', () => {

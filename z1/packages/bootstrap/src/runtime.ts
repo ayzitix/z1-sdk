@@ -65,6 +65,7 @@ import {
 } from '@z1/runtime'
 import { createToolCreatorService, toolCreatorEnabled } from '@z1/tool-creator'
 
+import { withBackgroundNotices } from './background-notice.ts'
 import { loadCassette } from './cassette.ts'
 import { checkpointsEnabled, withRunCheckpoints } from './checkpoints.ts'
 import type { RuntimeConfig } from './config.ts'
@@ -103,6 +104,14 @@ export interface RunOverrides {
    * disposed.
    */
   runId?: string
+  /**
+   * What cancels this run: the signal the caller hands `runGraph`, passed here
+   * as well rather than a second controller, so the run has one deadline and one
+   * interrupt. The runtime routes it to every hook child the run starts, so a
+   * Ctrl-C kills a slow hook instead of waiting out its deadline — 10 s by
+   * default, 300 s at most — and the call answers `cancelled` (§C.4).
+   */
+  signal?: AbortSignal
   approval: ApprovalService
   /**
    * Approval policy for module code. Module code is less trusted than a graph,
@@ -212,6 +221,47 @@ function hasActiveModule(store: ModuleStore): boolean {
  */
 export function builtinRegistry(): NodeRegistry {
   return createBuiltinRegistry()
+}
+
+/** One teardown step of {@link runTeardown}: what it stops, and what to call it. */
+export interface TeardownStep {
+  /**
+   * The name a failure is reported under. A close that could not stop the MCP
+   * servers has to say so in the words of the thing, not as "step 4".
+   */
+  readonly name: string
+  readonly dispose: () => void | Promise<void>
+}
+
+/**
+ * Run every teardown step, in order, whatever the step before it did.
+ *
+ * A straight sequence loses everything after the first throw, and a `dispose`
+ * that throws is not hypothetical: `BackgroundTasks.dispose()` rewrites
+ * `task.json` and fails on a read-only `.z1`. Stopping there would leave the MCP
+ * servers, the LSP child and the journal behind, with only the process `exit`
+ * hooks to reap them. So each step is awaited on its own, every failure is kept,
+ * and the last step runs regardless — which is why the caller's list ends with
+ * the journal. The failures are thrown after every step has run, the first one
+ * as the `cause`, so a close that was not clean is never reported as one that
+ * was.
+ */
+export async function runTeardown(steps: readonly TeardownStep[]): Promise<void> {
+  const failures: { name: string; error: unknown }[] = []
+  for (const step of steps) {
+    try {
+      await step.dispose()
+    } catch (error) {
+      failures.push({ name: step.name, error })
+    }
+  }
+  const first = failures[0]
+  if (first === undefined) return
+  const summary = failures.map((failure) => `${failure.name}: ${errorMessage(failure.error)}`)
+  throw new Error(
+    `close: ${String(failures.length)} teardown step(s) failed (${summary.join('; ')})`,
+    { cause: first.error },
+  )
 }
 
 interface ProvidedService {
@@ -346,6 +396,25 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
   }
 
   const memory = config.useMemory ? new BranchMemory(journal) : undefined
+  /**
+   * The run's default artifact store: the journal's own `blobs` table.
+   *
+   * It has to be this one. Before it, `createRuntime` handed every run the
+   * mock's in-process `Map`, so an attached image - a digest a message now
+   * refers to - vanished with the process and a session reopened tomorrow
+   * replayed a part nobody could resolve. Blobs live in the shared journal for
+   * the same reason runs and events do: a digest must outlive the process that
+   * made it. `put` is synchronous on the same handle the journal writes events
+   * with, so the bytes are committed before the `node.completed` naming them.
+   */
+  const journalArtifacts: ArtifactService = {
+    put: async (data, mime) => journal.putBlob(data, mime),
+    get: async (hash) => {
+      const blob = journal.getBlob(hash)
+      if (blob === undefined) throw new Error(`artifact not found: ${hash}`)
+      return blob.bytes
+    },
+  }
   const mock = createMockRuntimeServices()
   // `memory` keeps the mock's in-process map (tests); `local` is the real disk,
   // rooted at the workspace so a relative spill lands under `config.cwd`.
@@ -364,6 +433,7 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
     providers: config.providers,
     env: config.env,
     mock: mock.llm,
+    artifacts: journalArtifacts,
   })
   // A cassette replaces the transport outright: replay must never reach the
   // network, and `--live` is irrelevant to it.
@@ -508,6 +578,10 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
         llmFor: (runId: string) => runLlm.get(runId),
         tools: mock.tools,
         fs: moduleFs,
+        // Assembled here and nowhere else: a worker module's `ctx.artifacts`
+        // resolves through the broker to this store, so `image.read` in
+        // `z1-tools` writes a digest the provider can read back by hash.
+        artifacts: journalArtifacts,
         approval: moduleNodeApproval,
         approvalFor: approvalForRun,
       },
@@ -722,6 +796,14 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
 
       let registry: NodeRegistry = cloneRegistry(builtins)
       let services: RuntimeServices | undefined
+      /**
+       * The recording service this run's module bridge resolves through
+       * `runLlm`. It is *not* `services.llm`: the background notice rides in
+       * front of the turn's request, and a module's own model call is not the
+       * turn — handing the note to one would claim it without the agent reading
+       * it.
+       */
+      let moduleLlm: LlmService | undefined
       let skillSurface: SkillSurface = overrides.skills ?? emptySkillSurface()
       const approval = overrides.moduleApproval ?? overrides.approval
 
@@ -753,8 +835,7 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
               if (runApprovals.get(overrides.runId) === approval) {
                 runApprovals.delete(overrides.runId)
               }
-              const decorated = services?.llm
-              if (decorated !== undefined && runLlm.get(overrides.runId) === decorated) {
+              if (moduleLlm !== undefined && runLlm.get(overrides.runId) === moduleLlm) {
                 runLlm.delete(overrides.runId)
               }
             }
@@ -830,13 +911,22 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
           overrides.model === undefined
             ? undefined
             : toolCreatorGenerate(runLlmService, overrides.model)
+        // The turn's notice (§C.6): whatever finished since the last turn rides
+        // in front of the first request this run makes, and is claimed as it is
+        // delivered. Composed **outside** the recording decorator, so the
+        // journal holds the text the model actually read. `tool.create` and the
+        // module bridge keep `runLlmService`: those calls are not the turn.
+        const turnLlmService = withBackgroundNotices({
+          inner: runLlmService,
+          workspace: config.cwd,
+        })
         // Resolved once because two services need it: the run's `artifacts` and
         // the MCP decorator, which puts a server's image or audio block here so
         // it is addressable by hash instead of inlined into a transcript.
         const runArtifacts: ArtifactService =
           overrides.artifacts ??
           (provided.artifacts?.instance as ArtifactService | undefined) ??
-          mock.artifacts
+          journalArtifacts
         // MCP sits above `env.keys` and the installed/module tools, so no module
         // can answer an `mcp.` name (§C.6). Approval is asked here, before any
         // byte reaches a server, and never cached.
@@ -880,12 +970,6 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
                   ),
               })
 
-        // Hooks sit **outermost**, above `tool.create`, the installed tools,
-        // `env.keys` and `@z1/mcp`: a `PreToolUse` deny then costs no approval
-        // prompt and sends no byte to a server, and it is still *inside* the
-        // tool gate, which wraps whatever this run returns — so a hook can
-        // never observe or resurrect a name the run does not advertise (§D.1).
-        //
         // On by default; `Z1_TOOL_CREATOR=0` turns the creator off, and then the
         // run's tool service is the very same instance it was. Without a run
         // model the tool keeps reporting `model_unavailable` instead of calling
@@ -901,23 +985,16 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
               ...(toolGenerate === undefined ? {} : { generate: toolGenerate }),
             })
           : withSkills
-        const withHooks = hooks.toolService({
-          inner: runToolsService,
-          context: hookContext({
-            runId: overrides.runId ?? '',
-            cwd: config.cwd,
-            ...overrides.hookContext,
-          }),
-        })
-        // Checkpoints are the **outermost** link: they must see every name the
-        // model can call — including the ones hooks, MCP and `tool.create`
-        // answer — because a checkpoint taken inside a decorator would miss the
-        // paths that decorator itself mutates. When the store is off or absent
-        // the run's service is the very instance it had.
+        // Checkpoints sit directly inside the hooks: they must see every name
+        // the model can call — including the ones `tool.create`, MCP, `env.keys`,
+        // the installed tools and the module composite answer — because a capture
+        // taken inside a decorator would miss the paths that decorator itself
+        // mutates. When the store is off or absent the run's service is the very
+        // instance it had.
         const withCheckpoints =
           checkpointStore === undefined
-            ? withHooks
-            : withRunCheckpoints(withHooks, {
+            ? runToolsService
+            : withRunCheckpoints(runToolsService, {
                 store: checkpointStore,
                 log: serviceLog,
                 facts: {
@@ -930,12 +1007,30 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
                     : { turn: overrides.hookContext.turn }),
                 },
               })
+        // Hooks are **outermost**, above checkpoints as well as `tool.create`,
+        // the installed tools, `env.keys` and `@z1/mcp`: a `PreToolUse` deny then
+        // costs no approval prompt, sends no byte to a server and leaves no
+        // checkpoint — a deny that still copied a blob and bumped a revision for
+        // a write that never happened would be worth nothing. Only one decorator
+        // can hold the outermost position and it is this one (§D.1). It is still
+        // *inside* the tool gate, which wraps whatever this run returns, so a
+        // hook can never observe or resurrect a name the run does not advertise.
+        const withHooks = hooks.toolService({
+          inner: withCheckpoints,
+          context: hookContext({
+            runId: overrides.runId ?? '',
+            cwd: config.cwd,
+            ...overrides.hookContext,
+          }),
+          // The run's own cancel, so Ctrl-C reaches a hook child (§C.4).
+          ...(overrides.signal === undefined ? {} : { signal: overrides.signal }),
+        })
 
         services = {
-          llm: runLlmService,
+          llm: turnLlmService,
           // Hooks never add, remove or rewrite a schema: with no hooks
           // configured this is the very instance the run had before.
-          tools: withCheckpoints,
+          tools: withHooks,
           fs: overrides.fs ?? (provided.fs?.instance as FsService | undefined) ?? fs,
           artifacts: runArtifacts,
           approval: overrides.approval,
@@ -948,7 +1043,8 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
           ...(overrides.onLog === undefined ? {} : { onLog: overrides.onLog }),
         }
 
-        if (overrides.runId !== undefined) runLlm.set(overrides.runId, services.llm)
+        moduleLlm = runLlmService
+        if (overrides.runId !== undefined) runLlm.set(overrides.runId, runLlmService)
         if (closed) throw new Error('runtime is closed')
         return handle
       } catch (error) {
@@ -963,30 +1059,62 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
     async close(): Promise<void> {
       closing ??= (async () => {
         closed = true
-        await Promise.allSettled([...handles].map((handle) => handle.dispose()))
-        // The persistent runtime is disposed exactly once, after every run has
-        // unregistered: node executions and worker services share it.
-        await moduleRuntime?.dispose()
-        moduleRuntime = undefined
-        moduleRuntimeStart = undefined
-        await Promise.allSettled(
-          startedHostModules.splice(0).map((entry) => entry.started.dispose()),
-        )
-        hostRegistry.clear()
-        providedHostServices = undefined
-        // Every hook child still in flight: abort signals the group, the grace
-        // SIGKILLs it, and the asynchronous hooks settle or are gone. Before the
-        // MCP sweep, so a hook cannot observe a half-closed supervisor.
-        await hooks.dispose()
-        // Every MCP child: SIGTERM, grace, SIGKILL; every pending request
-        // rejected with `E_SHUTDOWN`; every timer cleared. Idempotent.
-        await mcp.dispose()
-        // The checker child: `{op:'dispose'}`, 200 ms, SIGTERM, 1 s, SIGKILL, and
-        // untracked from the host registry either way (§D.3). This is the only
-        // thing that stops it — a run's `dispose()` must not, or a chat session
-        // would pay a cold start on the first edit of every turn.
-        await lsp.dispose()
-        journal.close()
+        // Every step runs even when an earlier one throws, and the journal is
+        // closed last whatever happened: a failing `dispose` in the middle used
+        // to leave the MCP servers and the LSP child alive and the journal open,
+        // with the memoised rejection as the only record of it.
+        await runTeardown([
+          {
+            name: 'runs',
+            dispose: async () => {
+              await Promise.allSettled([...handles].map((handle) => handle.dispose()))
+            },
+          },
+          {
+            // The persistent runtime is disposed exactly once, after every run
+            // has unregistered: node executions and worker services share it.
+            name: 'module runtime',
+            dispose: async () => {
+              await moduleRuntime?.dispose()
+              moduleRuntime = undefined
+              moduleRuntimeStart = undefined
+            },
+          },
+          {
+            name: 'host services',
+            dispose: async () => {
+              await Promise.allSettled(
+                startedHostModules.splice(0).map((entry) => entry.started.dispose()),
+              )
+              hostRegistry.clear()
+              providedHostServices = undefined
+            },
+          },
+          {
+            // Every hook child still in flight: abort signals the group, the
+            // grace SIGKILLs it, and the asynchronous hooks settle or are gone.
+            // Before the MCP sweep, so a hook cannot observe a half-closed
+            // supervisor.
+            name: 'hooks',
+            dispose: () => hooks.dispose(),
+          },
+          {
+            // Every MCP child: SIGTERM, grace, SIGKILL; every pending request
+            // rejected with `E_SHUTDOWN`; every timer cleared. Idempotent.
+            name: 'mcp',
+            dispose: () => mcp.dispose(),
+          },
+          {
+            // The checker child: `{op:'dispose'}`, 200 ms, SIGTERM, 1 s, SIGKILL,
+            // and untracked from the host registry either way (§D.3). This is
+            // the only thing that stops it — a run's `dispose()` must not, or a
+            // chat session would pay a cold start on the first edit of every
+            // turn.
+            name: 'lsp',
+            dispose: () => lsp.dispose(),
+          },
+          { name: 'journal', dispose: () => journal.close() },
+        ])
       })()
       return await closing
     },

@@ -102,6 +102,31 @@ describe('core.plan', () => {
   })
 })
 
+describe('core.loop step 3', () => {
+  const step = loopBody.split('\n').find((line) => line.startsWith('3. Plan:')) ?? ''
+
+  test('asks for the task shape plan.write accepts, and for no field it lacks', () => {
+    // `plan.write`'s task item is `additionalProperties: false` over exactly
+    // `id`, `title`, `status`, `dependsOn`, `owner` and `note` (z1-tools
+    // `index.js`), so a plan described in any other field is a schema error
+    // rather than a plan. `risk` in particular has nowhere to go.
+    const FIELDS = ['id', 'title', 'status', 'dependsOn', 'owner', 'note']
+    expect(step).not.toBe('')
+
+    const named = [...step.matchAll(/`([^`]+)`/g)]
+      .map((match) => match[1] ?? '')
+      .filter((token) => token !== 'plan.write')
+
+    expect(named.length).toBeGreaterThan(0)
+    for (const field of named) expect(FIELDS).toContain(field)
+    expect(step).not.toMatch(/\brisk\b/i)
+  })
+
+  test('keeps plan.write behind its conditional', () => {
+    expect(step).toContain('`plan.write` when this run exposes it')
+  })
+})
+
 describe('core.plan and core.loop share one trigger', () => {
   test('the plan section quotes it', () => {
     expect(planBody).toContain(TRIGGER)

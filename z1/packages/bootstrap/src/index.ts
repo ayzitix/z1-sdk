@@ -13,6 +13,11 @@ export { checkpointsEnabled, checkpointScope, withRunCheckpoints } from './check
 export type { CheckpointRunFacts } from './checkpoints.ts'
 export { createLocalFsService } from './fs-local.ts'
 export { createTemplateRegistry } from './templates.ts'
+// The notice seam: a caller that owns a prompt (the console, a script) drains
+// what finished and gets the text to put in the next turn's seed, with the
+// claim-once order already inside. `createRuntime` uses the same seam.
+export { takeBackgroundNotices } from './background-notice.ts'
+export type { BackgroundNote } from './background-notice.ts'
 export {
   PACKAGE as SESSION_PACKAGE,
   SESSION_SCHEMA_VERSION,

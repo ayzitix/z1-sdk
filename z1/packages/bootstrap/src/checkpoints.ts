@@ -66,9 +66,13 @@ export function checkpointScope(facts: CheckpointRunFacts): CheckpointScope {
 }
 
 /**
- * Wrap a run's tool service so every mutating call is checkpointed — the
- * outermost link, so it sees every name the model can call, including the ones
- * hooks, MCP servers, installed tools and `tool.create` answer.
+ * Wrap a run's tool service so every mutating call is checkpointed.
+ *
+ * It sits directly **inside** the hooks decorator, which is the outermost link
+ * of a run's tool chain, so a `PreToolUse` deny is decided before this one runs
+ * and costs no capture. What still reaches it is every name the model can call —
+ * the ones MCP servers, `env.keys`, the installed tools, `tool.create` and the
+ * module composite answer included — each with its own mutations declared.
  */
 export function withRunCheckpoints(
 	inner: ToolService,
