@@ -158,6 +158,14 @@ export interface HookToolInput {
 	/** The tools the run already has; every name goes here untouched. */
 	readonly inner: ToolService
 	readonly context?: Partial<HookContext>
+	/**
+	 * What cancels **this run**. A hook child otherwise waits out its deadline
+	 * (10 s by default, 300 s at most) while the person has already pressed
+	 * Ctrl-C, so the run's own signal is handed to the child: on abort the group
+	 * is SIGTERMed, SIGKILLed after the grace, and the hook settles `cancelled`
+	 * rather than `timed_out` (§C.4). Omitted, only `dispose()` ends a hook.
+	 */
+	readonly signal?: AbortSignal
 }
 
 export interface HooksServiceInput {
@@ -281,6 +289,7 @@ export function createHooksService(input: HooksServiceInput): HooksService {
 		context: HookContext,
 		payload: HookPayload,
 		env: Record<string, string>,
+		signal: AbortSignal,
 	): Promise<HookRunEntry> {
 		budget.startRun()
 		const entry = await runHook({
@@ -289,7 +298,7 @@ export function createHooksService(input: HooksServiceInput): HooksService {
 			cwd: context.cwd === '' ? workspace : context.cwd,
 			env,
 			owner: `hook:${spec.event}:${context.runId}`,
-			signal: controller.signal,
+			signal,
 			onSlow: (slow): void => {
 				const seconds = `${(slow.durationMs / 1_000).toFixed(1)}s`
 				log(
@@ -313,16 +322,22 @@ export function createHooksService(input: HooksServiceInput): HooksService {
 	/**
 	 * Run hooks in file order until one blocks, the budget runs out, or the list
 	 * ends. A hook after a block is `skipped`, not a failure: it was never asked.
+	 *
+	 * `options.signal` is the run's own cancel when the caller has one, so a hook
+	 * child dies with the interrupt instead of holding it for its deadline. The
+	 * events that have no run behind them (a session's `Stop`) pass nothing and
+	 * fall back to this service's `dispose()` signal.
 	 */
 	async function runSequence(
 		specs: readonly HookSpec[],
 		context: HookContext,
 		tool: { readonly name: string; readonly callId: string; readonly file?: string } | undefined,
 		payloadOf: (spec: HookSpec) => HookPayload,
-		options: { readonly blocking: boolean; readonly ignoreBlock?: boolean },
+		options: { readonly blocking: boolean; readonly ignoreBlock?: boolean; readonly signal?: AbortSignal },
 	): Promise<SequenceResult> {
 		const runs: HookRunEntry[] = []
 		const contexts: HookContextEntry[] = []
+		const signal = options.signal ?? controller.signal
 		let blocker: HookRunEntry | undefined
 
 		for (const spec of specs) {
@@ -349,7 +364,7 @@ export function createHooksService(input: HooksServiceInput): HooksService {
 					cwd: context.cwd === '' ? workspace : context.cwd,
 					env,
 					owner: `hook:${spec.event}:${context.runId}`,
-					signal: controller.signal,
+					signal,
 				})
 					.then((entry) => {
 						budget.addWait(entry.durationMs)
@@ -366,7 +381,7 @@ export function createHooksService(input: HooksServiceInput): HooksService {
 				continue
 			}
 
-			const entry = await runOne(spec, context, payload, env)
+			const entry = await runOne(spec, context, payload, env, signal)
 			runs.push(entry)
 			if (entry.additionalContext !== undefined) {
 				contexts.push({ label: entry.label, text: entry.additionalContext })
@@ -450,6 +465,14 @@ export function createHooksService(input: HooksServiceInput): HooksService {
 			// run without hooks renders, lists and dispatches exactly as today.
 			if (!enabled || (pre.length === 0 && post.length === 0)) return toolInput.inner
 
+			// One signal for every hook this run's calls start: the run's own
+			// cancel (Ctrl-C) composed with the one `dispose()` aborts, so a hook
+			// dies with either and neither has to be a second mechanism.
+			const signal =
+				toolInput.signal === undefined
+					? controller.signal
+					: AbortSignal.any([controller.signal, toolInput.signal])
+
 			let calls = 0
 
 			/** The `PostToolUse` half, shared by a result and a throw. */
@@ -475,7 +498,7 @@ export function createHooksService(input: HooksServiceInput): HooksService {
 							isError,
 							durationMs,
 						}),
-					{ blocking: false },
+					{ blocking: false, signal },
 				)
 			}
 
@@ -500,7 +523,7 @@ export function createHooksService(input: HooksServiceInput): HooksService {
 								toolCallId,
 								toolInput: args,
 							}),
-						{ blocking: true },
+						{ blocking: true, signal },
 					)
 					if (before.blocked) {
 						// The sentence the model reads, verbatim (§B.7): `z1.tool.call`

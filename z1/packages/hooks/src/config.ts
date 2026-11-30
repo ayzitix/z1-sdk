@@ -11,11 +11,13 @@
  * mid-session cannot get a command executed in it.
  *
  * The workspace file can run commands, so it is read only when it is trusted —
- * `Z1_TRUST_CONFIG=1`, or `z1 hooks trust` recorded the sha256 of its canonical
- * JSON in `~/.config/z1/trust.json` (`./trust.ts`). Untrusted **or changed
- * since it was trusted** it is *skipped*, not refused, and says so in exactly
- * one line: refusing would leave every person who clones a repository unable to
- * run it, and trusting a file a `git pull` rewrote is the attack.
+ * `Z1_TRUST_CONFIG=1`, or `z1 hooks trust` recorded a sha256 of its canonical
+ * JSON **and of the files its commands name** in `~/.config/z1/trust.json`
+ * (`./trust.ts`). Untrusted **or changed since it was trusted** it is *skipped*,
+ * not refused, and says so in exactly one line: refusing would leave every
+ * person who clones a repository unable to run it, and trusting a file a `git
+ * pull` rewrote is the attack — whether it rewrote the config or the script the
+ * config names.
  *
  * Every refusal is one line, prefixed `hooks: `, naming the file and the
  * position (`PreToolUse[1].hooks[0].command`), because every caller prints it
