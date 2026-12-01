@@ -48,6 +48,7 @@ import {
 } from './process-run.ts'
 import { BackgroundTaskError, BackgroundTasks, backgroundTasksDir } from './background.ts'
 import { processCleanupIssue } from './process-cleanup.ts'
+import { windowsLaunchIssue } from './process-launch.ts'
 import { MAX_IMAGE_BYTES, readImageBytes, readImageFile, type StoredImage } from './image.ts'
 import type {
   ArtifactPutFileResult,
@@ -1765,6 +1766,10 @@ export class ModuleWorker {
         }
         const cleanupIssue = processCleanupIssue(request.command, request.args, protectedProcessIds)
         if (cleanupIssue !== undefined) throw new Error(cleanupIssue)
+        if (process.platform === 'win32') {
+          const launchIssue = windowsLaunchIssue(request.command, request.args, method)
+          if (launchIssue !== undefined) throw new Error(launchIssue)
+        }
         if (request.cwd !== undefined) {
           const cwdCheck = checkFsReal(this.#capabilities, 'read', request.cwd, this.#moduleDir)
           if (!cwdCheck.ok) {
@@ -1795,6 +1800,10 @@ export class ModuleWorker {
         const taskArgs = rawArgs ?? []
         const cleanupIssue = processCleanupIssue(command, taskArgs, protectedProcessIds)
         if (cleanupIssue !== undefined) throw new Error(cleanupIssue)
+        if (process.platform === 'win32') {
+          const launchIssue = windowsLaunchIssue(command, taskArgs, method)
+          if (launchIssue !== undefined) throw new Error(launchIssue)
+        }
         const rawCwd = args['cwd']
         // Same rule as `process.run`, verbatim: the module directory is this
         // call's own working directory by default, and a requested one must be

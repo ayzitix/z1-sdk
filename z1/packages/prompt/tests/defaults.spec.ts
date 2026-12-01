@@ -54,6 +54,7 @@ const TOOL_NAMES = [
   'image.read',
   'background.start',
   'background.output',
+  'browser.use',
   'lsp.diagnostics',
 ]
 
@@ -239,7 +240,7 @@ describe('buildPrompt', () => {
     const two = buildPrompt({ role: 'reviewer' })
     expect(one.hash).toBe(two.hash)
     expect(one.text).toBe(two.text)
-    expect(PROMPT_VERSION).toBe('16')
+    expect(PROMPT_VERSION).toBe('17')
   })
 
   test('matches the committed default snapshot', () => {

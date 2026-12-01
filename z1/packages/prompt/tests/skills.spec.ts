@@ -257,7 +257,7 @@ describe('core.skills', () => {
   })
 
   test('the default prompt stays unchanged when no skills are present', () => {
-    expect(PROMPT_VERSION).toBe('16')
+    expect(PROMPT_VERSION).toBe('17')
     const snapshot = readFileSync(new URL('./__snapshots__/default.txt', import.meta.url), 'utf8')
     expect(buildPrompt().text).toBe(snapshot)
     expect(buildPrompt().text).not.toContain('## Skills')

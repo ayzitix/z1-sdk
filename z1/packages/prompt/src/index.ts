@@ -61,7 +61,7 @@ import type { PromptSection, PromptVars, StackOptions, StackResult } from './typ
  * step. A run suspended under 5 resumes into a different system prompt, which
  * is what the version exists to make visible.
  */
-export const PROMPT_VERSION = '16'
+export const PROMPT_VERSION = '17'
 
 export interface BuildPromptOptions {
   /** Role delta appended after the core. Defaults to `coder`. */
