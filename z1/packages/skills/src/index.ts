@@ -2,9 +2,9 @@
  * Skills: discovery of `SKILL.md` packs, the per-skill on/off overlay, and the
  * `skill.load` host tool.
  *
- * Three roots in one precedence order — `~/.z1/skills`, `<repoRoot>/.z1/skills`,
- * `<workspace>/.z1/skills` — scanned to depth 2. The nearest root wins a
- * duplicate name, a broken file is one warning line and never a crash, and the
+ * The user root is `~/.z1/skills`. The repository and workspace can each
+ * supply `skills/` and `.z1/skills/`, scanned to depth 2. Project `.z1/skills`
+ * wins duplicates over plain `skills`. A broken file emits one warning, and the
  * body is reached only through `skill.load`, one skill per task on the model's
  * own decision. `allowed-tools` grants nothing: it is reported, never applied.
  *

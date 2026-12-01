@@ -155,6 +155,8 @@ export interface SessionStore {
 export interface ResolveSessionRootOptions {
   cwd: string
   env?: Record<string, string | undefined>
+  /** Resolve the probable location without creating or migrating anything. */
+  readOnly?: boolean
   /** Receives a human-readable reason when a rejected claim forced a fallback. */
   onWarning?: (message: string) => void
 }

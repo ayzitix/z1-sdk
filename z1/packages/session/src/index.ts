@@ -1,7 +1,7 @@
 /**
  * Project-local chat transcripts.
  *
- * A session is a directory of plain files under the repository (`z1/`), not a
+ * A session is a directory of plain files under the repository (`.z1/transcripts/`), not a
  * row in a database: the transcript stays greppable, diffable and survives a
  * rotated or moved journal. Messages are the record; the SQLite journal is
  * provenance only, reached through `SessionMeta.runs`.

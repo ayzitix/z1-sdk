@@ -47,6 +47,7 @@ import {
   type RunProcessOwner,
 } from './process-run.ts'
 import { BackgroundTaskError, BackgroundTasks, backgroundTasksDir } from './background.ts'
+import { processCleanupIssue } from './process-cleanup.ts'
 import { MAX_IMAGE_BYTES, readImageBytes, readImageFile, type StoredImage } from './image.ts'
 import type {
   ArtifactPutFileResult,
@@ -61,6 +62,7 @@ import type {
 } from './protocol.ts'
 
 const PACKAGE = '@z1/node-host'
+const protectedProcessIds = new Set([process.pid, process.ppid].filter((id) => id > 0))
 
 const HANDSHAKE_TIMEOUT_MS = 10_000
 /**
@@ -1087,6 +1089,11 @@ export class ModuleWorker {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     this.#child = child
+    const pid = child.pid
+    if (pid !== undefined) {
+      protectedProcessIds.add(pid)
+      child.once('close', () => protectedProcessIds.delete(pid))
+    }
 
     child.on('message', (message: unknown) => {
       this.#handleMessage(child, message)
@@ -1756,6 +1763,8 @@ export class ModuleWorker {
         if (!allowed.ok) {
           throw this.#denied(nodeId, 'process.run', request.command, allowed.reason)
         }
+        const cleanupIssue = processCleanupIssue(request.command, request.args, protectedProcessIds)
+        if (cleanupIssue !== undefined) throw new Error(cleanupIssue)
         if (request.cwd !== undefined) {
           const cwdCheck = checkFsReal(this.#capabilities, 'read', request.cwd, this.#moduleDir)
           if (!cwdCheck.ok) {
@@ -1784,6 +1793,8 @@ export class ModuleWorker {
           throw new Error('background.start args must be an array of strings')
         }
         const taskArgs = rawArgs ?? []
+        const cleanupIssue = processCleanupIssue(command, taskArgs, protectedProcessIds)
+        if (cleanupIssue !== undefined) throw new Error(cleanupIssue)
         const rawCwd = args['cwd']
         // Same rule as `process.run`, verbatim: the module directory is this
         // call's own working directory by default, and a requested one must be

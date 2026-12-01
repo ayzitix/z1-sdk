@@ -300,14 +300,20 @@ nothing calls the service's `fire`, so `SessionStart`, `UserPromptSubmit` and
 
 ## Skills
 
-A skill is a directory with a `SKILL.md`: instructions the model loads by name
-when a task matches. Three roots are scanned, farthest first —
-`<home>/.z1/skills`, `<repo>/.z1/skills`, `<workspace>/.z1/skills` — a root that
-does not exist is skipped, and two roots that resolve to one directory are read
-once. A directory holding a `SKILL.md` is a skill and is never descended into, so
+The interactive `z1-cli` lists skills in `/tools` as `skill.<name>` and
+includes enabled skills before calling the model. Optional `requires-tools`
+frontmatter lets the CLI flag unavailable tools. The SDK's `skill.load`
+interface is described below.
+
+A skill is a directory with a `SKILL.md`. Discovery scans `~/.z1/skills` and
+checks both `skills/` and `.z1/skills/` in the repository and current workspace.
+Missing roots are skipped and each directory is scanned once. A directory holding
+a `SKILL.md` is a skill and is never descended into, so
 its own `examples/` cannot yield a second one; discovery goes two levels deep
-(`skills/<name>/`, `skills/<group>/<name>/`). The nearer root wins a duplicate
-name, and the warning names both files.
+(`skills/<name>/`, `skills/<group>/<name>/`). For duplicate names, repository and
+workspace skills take precedence over personal skills. Of those, `.z1/skills`
+has priority over plain `skills`, and within either layout the nearer workspace
+wins. The duplicate warning names both files.
 
 ```markdown
 ---
@@ -550,7 +556,7 @@ Every row below is read by the runtime, with the value the code falls back to.
 | `Z1_TOOL_SDK_PATH` | unset | the z2q sdk checkout behind installed tools and `tool.create`; else a sibling `z1-tool-sdk` |
 | `Z1_PROTECTED_ROOTS` | unset | extra directories an installed tool refuses to write into, `path.delimiter`-separated; an older z2q ignores them |
 | `Z1_VISION_MODELS` | unset | which `provider/model` values accept images; empty means none |
-| `Z1_SESSIONS_DIR` | unset | the session root; a populated foreign directory is refused |
+| `Z1_SESSIONS_DIR` | `.z1/transcripts` in the project | override the session root |
 | `XDG_CONFIG_HOME` | `~/.config` | base of the `z1/` files: `hooks.json`, `mcp.json`, `skills.json`, `trust.json` |
 | `XDG_DATA_HOME` | `~/.local/share` | base of the per-project session fallback |
 | `HOME` | the OS home | the home skills and sessions expand `~` from |

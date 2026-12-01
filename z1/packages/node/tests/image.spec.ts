@@ -133,7 +133,14 @@ describe('isVisionModel', () => {
     expect(isVisionModel('river', 'claude-3-5-sonnet-20241022', env())).toBe(true)
     expect(isVisionModel('river', 'qwen2.5-vl-7b-instruct', env())).toBe(true)
     expect(isVisionModel('river', 'llava:13b', env())).toBe(true)
-    expect(isVisionModel('river', 'deepseek-ai/DeepSeek-V4.1-Flash', env())).toBe(false)
+  })
+
+  test('recognizes DeepSeek V4.1 Flash and its API alias', () => {
+    expect(isVisionModel('river', 'deepseek-ai/DeepSeek-V4.1-Flash', env())).toBe(true)
+    expect(isVisionModel('river', 'deepseek-v4.1-flash', env())).toBe(true)
+    expect(isVisionModel('deepseek', 'deepseek-flash', env())).toBe(true)
+    expect(isVisionModel('river', 'deepseek-ai/DeepSeek-V3.2', env())).toBe(false)
+    expect(isVisionModel('river', 'deepseek-ai/DeepSeek-V4.1-Flash', env('river/gpt-4o'))).toBe(false)
   })
 
   test('a provider id the table does not know is irrelevant to the built-in match', () => {

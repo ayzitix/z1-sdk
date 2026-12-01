@@ -3,7 +3,7 @@
  * `tool.ts` never disagree about what a skill, a scope or a warning is.
  */
 
-/** Where a skill was found. Table order is precedence order, nearest last. */
+/** Where a skill was found. */
 export type SkillScope = 'user' | 'project' | 'workspace'
 
 /**
@@ -24,6 +24,8 @@ export interface SkillRecord {
   directory: string
   license: string | null
   allowedTools: string[]
+  /** Tools the CLI reports as unavailable when adding the skill to context. */
+  requiresTools?: string[]
   /** Every frontmatter key, in file order. Names the ones we ignore too. */
   keys: string[]
   /** `stat` size of `SKILL.md`. */
@@ -65,7 +67,7 @@ export interface SkillRoot {
 }
 
 export interface SkillCatalog {
-  /** In table order: user, project, workspace. Equal roots are removed. */
+  /** Lowest precedence first. Equal roots are removed. */
   roots: SkillRoot[]
   /** Sorted by name, code-point, so every surface agrees on order. */
   skills: SkillRecord[]

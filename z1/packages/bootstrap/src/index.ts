@@ -48,7 +48,7 @@ export { builtinRegistry, createRuntime } from './runtime.ts'
 export type { RunHandle, RunOverrides, Runtime } from './runtime.ts'
 // A run's skills: the caller renders `handle.skills.skills` as the prompt
 // section and cannot build a section for a run that has no `skill.load`.
-export { createSkillSurface, discoverSkills, emptySkillSurface } from '@z1/skills'
+export { createSkillSurface, discoverSkills, emptySkillSurface, renderSkillResult } from '@z1/skills'
 export type { SkillCatalog, SkillRecord, SkillSurface, SkillWarning } from '@z1/skills'
 // `z1-cli` reads `runtime.mcp` for the startup line and the five verbs, so the
 // supervisor's own types belong here rather than behind a second import.

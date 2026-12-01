@@ -226,7 +226,7 @@ function inside(parent: string, child: string): boolean {
   return path !== '' && !path.startsWith('..') && !isAbsolute(path)
 }
 
-function filesLine(record: SkillRecord): string {
+function filesLine(record: SkillRecord, resourceTool: boolean): string {
   const files = listSkillFiles(record.directory)
   const shown = files.slice(0, MAX_LISTED_FILES)
   const hidden = files.length - shown.length
@@ -238,7 +238,7 @@ function filesLine(record: SkillRecord): string {
   const rest =
     hidden === 0
       ? ''
-      : ` (+${String(hidden)} more — skill.load with "file" reads one by its path)`
+      : ` (+${String(hidden)} more${resourceTool ? ' — skill.load with "file" reads one by its path' : ''})`
   return `Files in this skill (paths relative to ${directory}): ${listed}${rest}`
 }
 
@@ -257,6 +257,8 @@ export interface RenderSkillResultOptions {
   file?: string | undefined
   isToolEnabled?: ((name: string) => boolean) | undefined
   maxBytes: number
+  /** Whether the model can use `skill.load` to read the remaining resources. */
+  resourceTool?: boolean
 }
 
 /** The §C3 result: a plain string, because a JSON-escaped 60 KiB body costs tokens. */
@@ -335,7 +337,7 @@ export function renderSkillResult(options: RenderSkillResultOptions): string {
   lines.push('</skill>')
 
   if (file === undefined) {
-    lines.push('', filesLine(record))
+    lines.push('', filesLine(record, options.resourceTool ?? true))
     const missing = notEnabledLine(record, options.isToolEnabled ?? (() => true))
     if (missing !== undefined) lines.push(missing)
   }

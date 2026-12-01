@@ -2,12 +2,8 @@
  * Where a project's sessions live.
  *
  * The root is deliberately *not* derived from a global default alone: a
- * transcript belongs to the repository it describes, so a fresh repo gets
- * `<repo>/z1/`. Two things can take that slot away — the user setting
- * `Z1_SESSIONS_DIR`, or a `z1/` folder that is already something else (the
- * classic collision: reviewing `z1-sdk` itself, whose repo root *is* the SDK
- * source tree). Both are answered with a different, explicit root rather than
- * by writing sessions into a source tree.
+ * transcript belongs to the repository it describes. Its default store is
+ * `<repo>/.z1/transcripts/`, beside the other local state.
  *
  * @module @z1/session/paths
  */
@@ -18,9 +14,11 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -271,19 +269,20 @@ function excludeFromGit(root: string, repoRoot: string): void {
 }
 
 /**
- * `true` when `<repo>/z1` can host sessions: it already is a session root, is
- * empty, or does not exist yet and can be created. A populated folder that is
- * not ours (a source tree, a hand-made directory) is left alone.
+ * A missing, empty or already owned directory can host sessions.
  */
-function claimCandidate(dir: string): boolean {
-  if (existsSync(dir)) {
-    if (!isDirectory(dir)) return false
-    if (isSessionRoot(dir)) return true
-    return isEmptyDirectory(dir)
-  }
+function claimable(dir: string): boolean {
+  return !existsSync(dir) || (isDirectory(dir) && (isSessionRoot(dir) || isEmptyDirectory(dir)))
+}
+
+/** Only a store with the old layout is eligible for an automatic rename. */
+function legacySessionRoot(dir: string): boolean {
   try {
-    mkdirSync(dir, { recursive: true, mode: DIR_MODE })
-    return true
+    if (!lstatSync(dir).isDirectory()) return false
+    const marker = join(dir, MARKER_FILE)
+    const stats = lstatSync(marker)
+    return stats.isFile() && stats.size === MARKER_CONTENT.length &&
+      readFileSync(marker, 'utf8') === MARKER_CONTENT
   } catch {
     return false
   }
@@ -304,11 +303,11 @@ function fallbackRoot(cwd: string, env: Env): string {
 /**
  * Resolve (and create) the session root for `cwd`.
  *
- * Precedence: `Z1_SESSIONS_DIR` → `<repoRoot>/z1` → per-project fallback under
- * `~/.local/share/z1/projects`. Creating directories here is intentional: the
- * decision itself is "can this folder hold sessions", which needs the folder.
+ * Precedence: `Z1_SESSIONS_DIR` → `<repoRoot>/.z1/transcripts` → per-project
+ * fallback under `~/.local/share/z1/projects`. A read-only resolution is used
+ * by one-shot callers that only need to display the path.
  *
- * The override is a *claim*, exactly like `<repoRoot>/z1`: it is accepted only
+ * The override is a *claim*: it is accepted only
  * when it already is a session root (marker), is empty, or does not exist yet.
  * A populated foreign directory (`Z1_SESSIONS_DIR=.`, a notes folder, a source
  * tree) is never chmod'ed, never given a `.gitignore`, and never written into;
@@ -319,38 +318,75 @@ export function resolveSessionRoot(options: ResolveSessionRootOptions): Resolved
   const env = options.env ?? process.env
   const cwd = resolve(options.cwd)
   const repoRoot = findRepoRoot(cwd) ?? cwd
+  const fallback = fallbackRoot(repoRoot, env)
+  const finish = (root: string, mode: ResolvedSessionRoot['mode'], warning?: string): ResolvedSessionRoot => {
+    if (!options.readOnly) {
+      ensureSessionRoot(root)
+      if (mode !== 'fallback') excludeFromGit(root, repoRoot)
+      if (warning !== undefined) options.onWarning?.(warning)
+    }
+    return { root, mode, repoRoot, ...(warning === undefined ? {} : { warning }) }
+  }
 
   const override = env.Z1_SESSIONS_DIR?.trim()
   if (override !== undefined && override !== '') {
     const candidate = resolve(cwd, expandHome(override, env))
-    if (claimCandidate(candidate)) {
-      ensureSessionRoot(candidate)
-      // An override inside the repository must not dirty `git status` either.
-      excludeFromGit(candidate, repoRoot)
-      return { root: candidate, mode: 'override', repoRoot }
+    if (claimable(candidate)) {
+      try {
+        return finish(candidate, 'override')
+      } catch {
+        return finish(fallback, 'fallback', `Could not open Z1_SESSIONS_DIR=${candidate}; using ${fallback} instead`)
+      }
     }
-    const root = fallbackRoot(repoRoot, env)
-    ensureSessionRoot(root)
     const warning =
       `Z1_SESSIONS_DIR=${candidate} is a populated directory that is not a z1 session root; ` +
-      `refusing to claim it (no chmod, no .gitignore) and using ${root} instead`
-    options.onWarning?.(warning)
-    return { root, mode: 'fallback', repoRoot, warning }
+      `refusing to claim it (no chmod, no .gitignore) and using ${fallback} instead`
+    return finish(fallback, 'fallback', warning)
   }
 
-  const candidate = join(repoRoot, 'z1')
-  if (claimCandidate(candidate)) {
+  const state = join(repoRoot, '.z1')
+  const candidate = join(state, 'transcripts')
+  const localLegacy = join(repoRoot, 'z1')
+  const legacy = [localLegacy, fallback].find(legacySessionRoot)
+  // Do not relocate transcripts through a symlink or junction in .z1.
+  const local = claimable(candidate) && ![state, candidate].some((path) => {
     try {
-      ensureSessionRoot(candidate)
-      excludeFromGit(candidate, repoRoot)
-      return { root: candidate, mode: 'project', repoRoot }
+      return !lstatSync(path).isDirectory()
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+    }
+  })
+  if (options.readOnly) {
+    return local ? finish(candidate, 'project') : finish(legacy ?? fallback, 'fallback')
+  }
+  if (local) {
+    let migrationWarning: string | undefined
+    if (legacy !== undefined && !existsSync(candidate)) {
+      try {
+        const knownEntries = new Set([MARKER_FILE, GITIGNORE_FILE, LATEST_FILE, SESSIONS_DIR, TRASH_DIR])
+        if (readdirSync(legacy).some((name) => !knownEntries.has(name))) {
+          throw new Error('the old folder contains files outside the session-store layout')
+        }
+        mkdirSync(state, { recursive: true, mode: DIR_MODE })
+        renameSync(legacy, candidate)
+      } catch (error) {
+        if (!isSessionRoot(candidate)) {
+          const reason = error instanceof Error ? error.message : String(error)
+          return finish(legacy, 'fallback', `Could not move sessions to ${candidate}; using ${legacy}: ${reason}`)
+        }
+      }
+    }
+    if (legacy !== undefined && legacySessionRoot(legacy)) {
+      migrationWarning = `Older sessions remain in ${legacy}; set Z1_SESSIONS_DIR to that path to open them.`
+    }
+    try {
+      return finish(candidate, 'project', migrationWarning)
     } catch {
-      // A read-only checkout can have an empty/owned z1/ but no writable files.
-      // Fall through to the per-project data directory instead of failing boot.
+      // The checkout can be read-only even when its layout is claimable.
     }
   }
-
-  const root = fallbackRoot(repoRoot, env)
-  ensureSessionRoot(root)
-  return { root, mode: 'fallback', repoRoot }
+  const root = legacy ?? fallback
+  return finish(root, 'fallback', legacy === localLegacy
+    ? `Could not use ${candidate}; keeping sessions in ${localLegacy}.`
+    : undefined)
 }

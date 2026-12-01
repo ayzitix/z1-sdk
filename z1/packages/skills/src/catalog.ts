@@ -128,10 +128,9 @@ export interface SkillRootsInput {
 }
 
 /**
- * The three roots in table order — `user`, `project`, `workspace` — with equal
- * roots removed. A workspace that *is* the repository therefore lists two rows,
- * and the survivor keeps the lowest scope, because precedence is read from the
- * bottom of the table up: nearest first, one entry per directory.
+ * Roots are ordered from lowest to highest precedence. Within each project
+ * directory layout, the nearer workspace wins. Equal directories are scanned
+ * once and keep the first scope.
  */
 export function skillRoots(input: SkillRootsInput): SkillRoot[] {
   const env = input.env ?? {}
@@ -140,6 +139,10 @@ export function skillRoots(input: SkillRootsInput): SkillRoot[] {
   const candidates: { scope: SkillScope; path: string }[] = [
     { scope: 'user', path: join(home, '.z1', 'skills') },
   ]
+  if (repoRoot !== undefined) {
+    candidates.push({ scope: 'project', path: join(repoRoot, 'skills') })
+  }
+  candidates.push({ scope: 'workspace', path: join(input.cwd, 'skills') })
   if (repoRoot !== undefined) {
     candidates.push({ scope: 'project', path: join(repoRoot, '.z1', 'skills') })
   }
@@ -311,7 +314,7 @@ function stringField(value: string | string[] | undefined): string | undefined {
   return undefined
 }
 
-function listField(value: string | string[] | undefined): string[] {
+function listField(value: string | string[] | undefined, limit = MAX_SKILL_ALLOWED_TOOLS): string[] {
   if (value === undefined) return []
   const raw = typeof value === 'string' ? value.split(',') : value
   const seen = new Set<string>()
@@ -321,7 +324,7 @@ function listField(value: string | string[] | undefined): string[] {
     if (name === '' || seen.has(name)) continue
     seen.add(name)
     tools.push(name)
-    if (tools.length >= MAX_SKILL_ALLOWED_TOOLS) break
+    if (tools.length >= limit) break
   }
   return tools
 }
@@ -406,6 +409,8 @@ function readSkill(file: FoundFile, display: (path: string) => string): ReadResu
   }
 
   const license = stringField(parsed.fields.get('license'))?.trim()
+  const requirements = parsed.fields.get('requires-tools')
+  const requiresTools = listField(requirements, MAX_SKILL_ALLOWED_TOOLS + 1)
   return {
     record: {
       name: rawName,
@@ -416,6 +421,9 @@ function readSkill(file: FoundFile, display: (path: string) => string): ReadResu
       license:
         license === undefined || license === '' ? null : license.slice(0, MAX_SKILL_LICENSE_LENGTH),
       allowedTools: listField(parsed.fields.get('allowed-tools')),
+      ...((Array.isArray(requirements) || requiresTools.length > 0) && requiresTools.length <= MAX_SKILL_ALLOWED_TOOLS
+        ? { requiresTools }
+        : {}),
       keys: parsed.keys,
       bytes,
       files: listSkillFiles(file.directory).length,
@@ -433,7 +441,7 @@ export interface DiscoverSkillsOptions extends SkillRootsInput {
 }
 
 /**
- * The catalog for one run: three roots, every `SKILL.md` at depth 1–2, the
+ * The catalog for one run: every `SKILL.md` at depth 1–2 under skill roots, the
  * near root winning a duplicate name, one warning line per broken file.
  *
  * Broken input never throws: a malformed `SKILL.md` is a warning and the walk
@@ -466,7 +474,7 @@ export function discoverSkills(input: DiscoverSkillsOptions): SkillCatalog {
         byName.set(record.name, { record, rootIndex })
         continue
       }
-      // The nearer root wins; inside one root the first walked wins. Either way
+      // The higher-priority root wins; inside one root the first walked wins. Either way
       // the loser is named in full, because "duplicate" is useless without both
       // paths, and a same-named file in two roots is invisible otherwise.
       const keepNew = rootIndex > existing.rootIndex

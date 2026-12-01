@@ -116,6 +116,19 @@ describe('a user message with images', () => {
     expect((content as { type: string }[])[0]?.type).toBe('image_url')
   })
 
+  test('sends images to River DeepSeek V4.1 Flash with the default model list', async () => {
+    const captured: Captured[] = []
+    const llm = service({ artifacts: store() }, captured)
+    await llm.chat({
+      model: { provider: 'river', model: 'deepseek-ai/DeepSeek-V4.1-Flash' },
+      messages: [{ role: 'user', content: '', parts: [part() as never] }],
+    })
+    expect(captured[0]?.body['model']).toBe('deepseek-ai/DeepSeek-V4.1-Flash')
+    expect(wireMessages(captured)[0]?.['content']).toEqual([
+      { type: 'image_url', image_url: { url: `data:image/png;base64,${Buffer.from(PNG_BYTES).toString('base64')}` } },
+    ])
+  })
+
   test('keeps a text-only message a plain string, so every old body is unchanged', async () => {
     const captured: Captured[] = []
     await service({ artifacts: store() }, captured).chat(
@@ -212,12 +225,12 @@ describe('a tool message with images is lifted', () => {
 
 describe('a model that is not declared vision-capable', () => {
   const refusal =
-    'the model "river/deepseek-ai/DeepSeek-V4.1-Flash" is not declared vision-capable, so the 1 attached image was not sent. ' +
-    'If the model does accept images, declare it with Z1_VISION_MODELS=river/deepseek-ai/DeepSeek-V4.1-Flash; ' +
+    'the model "river/deepseek-ai/DeepSeek-V3.2" is not declared vision-capable, so the 1 attached image was not sent. ' +
+    'If the model does accept images, declare it with Z1_VISION_MODELS=river/deepseek-ai/DeepSeek-V3.2; ' +
     'otherwise switch with /model <provider/model>.'
 
   const textOnly: ChatRequest = {
-    model: { provider: 'river', model: 'deepseek-ai/DeepSeek-V4.1-Flash' },
+    model: { provider: 'river', model: 'deepseek-ai/DeepSeek-V3.2' },
     messages: [{ role: 'user', content: 'why is this red?', parts: [part() as never] }],
   }
 

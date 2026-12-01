@@ -47,6 +47,7 @@ const TOOL_NAMES = [
   'tree',
   'stat',
   'subagent',
+  'reboot',
   'plan.write',
   'task.update',
   'skill.load',
@@ -238,7 +239,7 @@ describe('buildPrompt', () => {
     const two = buildPrompt({ role: 'reviewer' })
     expect(one.hash).toBe(two.hash)
     expect(one.text).toBe(two.text)
-    expect(PROMPT_VERSION).toBe('15')
+    expect(PROMPT_VERSION).toBe('16')
   })
 
   test('matches the committed default snapshot', () => {

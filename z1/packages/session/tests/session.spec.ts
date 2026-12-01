@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 
 import type { ChatMessage } from '@z1/node'
 import { afterEach, describe, expect, test } from 'vitest'
@@ -97,7 +97,7 @@ describe('transcript', () => {
     expect(session.meta.name).toBe('fix flaky auth test')
     expect(session.messages).toEqual([])
     expect(store.mode).toBe('project')
-    expect(store.root).toBe(join(cwd, 'z1'))
+    expect(store.root).toBe(join(cwd, '.z1', 'transcripts'))
 
     const toolCall = { id: 'call_1', name: 'fs.read', arguments: { path: 'a.ts', lines: [1, 2] } }
     store.appendTurn(session.meta.id, [system('be brief'), user('read a.ts')], { runId: 'run_a' })
@@ -719,7 +719,7 @@ describe('integrity regressions', () => {
     writeFileSync(join(repo, 'z1', 'sessions', 'fixtures', 'case.json'), '{}')
     const home = tempDir('z1-home-')
     const resolved = resolveSessionRoot({ cwd: repo, env: { HOME: home } })
-    expect(resolved.mode).toBe('fallback')
+    expect(resolved.mode).toBe('project')
     expect(readdirSync(join(repo, 'z1'))).toEqual(['sessions'])
   })
 
@@ -819,7 +819,7 @@ describe('root resolution', () => {
     expect(resolveSessionRoot({ cwd, env: {} }).mode).toBe('project')
   })
 
-  test('a repository uses <repo>/z1 and excludes it from git', () => {
+  test('a nested workspace shares the repository transcript store', () => {
     const repo = tempDir('z1-repo-')
     mkdirSync(join(repo, '.git', 'info'), { recursive: true })
     const nested = join(repo, 'src', 'deep')
@@ -828,8 +828,9 @@ describe('root resolution', () => {
     const resolved = resolveSessionRoot({ cwd: nested, env: {} })
     expect(resolved.mode).toBe('project')
     expect(resolved.repoRoot).toBe(repo)
-    expect(resolved.root).toBe(join(repo, 'z1'))
-    expect(existsSync(join(repo, 'z1', 'sessions'))).toBe(true)
+    expect(resolved.root).toBe(join(repo, '.z1', 'transcripts'))
+    expect(existsSync(join(repo, '.z1', 'transcripts', 'sessions'))).toBe(true)
+    expect(existsSync(join(repo, 'z1'))).toBe(false)
 
     // A plain `.git` dir is not a working git repo, so no exclude entry is
     // expected here; nothing may throw either.
@@ -839,21 +840,21 @@ describe('root resolution', () => {
     const worktree = tempDir('z1-worktree-')
     writeFileSync(join(worktree, '.git'), 'gitdir: /elsewhere\n', 'utf8')
     expect(resolveSessionRoot({ cwd: worktree, env: {} }).mode).toBe('project')
-    expect(resolveSessionRoot({ cwd: worktree, env: {} }).root).toBe(join(worktree, 'z1'))
+    expect(resolveSessionRoot({ cwd: worktree, env: {} }).root).toBe(join(worktree, '.z1', 'transcripts'))
   })
 
-  test('a real repository gets z1/ in .git/info/exclude', () => {
+  test('a real repository excludes the transcript store from git', () => {
     const repo = tempDir('z1-git-')
     execFileSync('git', ['init', '--quiet', repo], { stdio: 'ignore' })
     const resolved = resolveSessionRoot({ cwd: repo, env: {} })
     expect(resolved.mode).toBe('project')
-    expect(readFileSync(join(repo, '.git', 'info', 'exclude'), 'utf8')).toContain('/z1/')
+    expect(readFileSync(join(repo, '.git', 'info', 'exclude'), 'utf8')).toContain('/.z1/transcripts/')
 
     // Idempotent: resolving again does not duplicate the pattern.
     resolveSessionRoot({ cwd: repo, env: {} })
     const lines = readFileSync(join(repo, '.git', 'info', 'exclude'), 'utf8')
       .split('\n')
-      .filter((line) => line === '/z1/')
+      .filter((line) => line === '/.z1/transcripts/')
     expect(lines).toHaveLength(1)
   })
 
@@ -869,7 +870,7 @@ describe('root resolution', () => {
     )
   })
 
-  test('a pre-existing non-session z1/ falls back outside the project', () => {
+  test('a source tree named z1 is left alone and an occupied transcript path falls back', () => {
     const repo = tempDir('z1-collision-')
     const home = tempDir('z1-home-')
     mkdirSync(join(repo, '.git'), { recursive: true })
@@ -877,21 +878,39 @@ describe('root resolution', () => {
     writeFileSync(join(repo, 'z1', 'package.json'), '{"name":"z1-workspace"}', 'utf8')
 
     const resolved = resolveSessionRoot({ cwd: repo, env: { HOME: home } })
-    const key = `${repo.split('/').pop() ?? ''}-${createHash('sha1').update(resolve(repo)).digest('hex').slice(0, 8)}`
-    expect(resolved.mode).toBe('fallback')
-    expect(resolved.root).toBe(join(home, '.local', 'share', 'z1', 'projects', key, 'z1'))
+    expect(resolved.mode).toBe('project')
+    expect(resolved.root).toBe(join(repo, '.z1', 'transcripts'))
     expect(existsSync(join(resolved.root, '.z1-sessions'))).toBe(true)
     expect(existsSync(join(resolved.root, 'sessions'))).toBe(true)
     // The source tree is untouched.
     expect(readdirSync(join(repo, 'z1')).sort()).toEqual(['package.json', 'packages'])
 
-    // A file squatting on the name is the same story.
     const other = tempDir('z1-file-')
     mkdirSync(join(other, '.git'), { recursive: true })
-    writeFileSync(join(other, 'z1'), 'not a directory', 'utf8')
+    mkdirSync(join(other, '.z1'), { recursive: true })
+    writeFileSync(join(other, '.z1', 'transcripts'), 'not a directory', 'utf8')
     const fallback = resolveSessionRoot({ cwd: other, env: { HOME: home } })
     expect(fallback.mode).toBe('fallback')
     expect(fallback.root.startsWith(join(home, '.local', 'share', 'z1', 'projects'))).toBe(true)
+  })
+
+  test('moves a marked old store into .z1 and retains history and the latest session', () => {
+    const cwd = tempDir()
+    const legacyRoot = join(cwd, 'z1')
+    const oldStore = createSessionStore({ cwd, env: { Z1_SESSIONS_DIR: legacyRoot } })
+    const session = newSession(oldStore, cwd)
+    oldStore.appendTurn(session.meta.id, [user('old transcript')])
+    oldStore.setCurrent(session.meta.id)
+    mkdirSync(join(cwd, '.z1'))
+    writeFileSync(join(cwd, '.z1', 'plan.json'), 'existing plan')
+
+    const next = open(cwd)
+    expect(next.root).toBe(join(cwd, '.z1', 'transcripts'))
+    expect(next.latest()?.id).toBe(session.meta.id)
+    expect(next.load(session.meta.id)?.messages).toEqual([user('old transcript')])
+    expect(readFileSync(join(cwd, '.z1', 'plan.json'), 'utf8')).toBe('existing plan')
+    expect(existsSync(legacyRoot)).toBe(false)
+    expect(open(cwd).latest()?.id).toBe(session.meta.id)
   })
 
   test('a populated Z1_SESSIONS_DIR is refused, untouched, and named in a warning', () => {
@@ -923,10 +942,10 @@ describe('root resolution', () => {
     expect(existsSync(join(foreign, '.z1-sessions'))).toBe(false)
     expect(existsSync(join(foreign, '.gitignore'))).toBe(false)
     expect(existsSync(join(foreign, 'sessions'))).toBe(false)
-    expect(statSync(foreign).mode & 0o777).toBe(0o755)
+    if (process.platform !== 'win32') expect(statSync(foreign).mode & 0o777).toBe(0o755)
 
     // The fallback is the real per-project root, under the injected HOME.
-    const key = `${repo.split('/').pop() ?? ''}-${createHash('sha1').update(resolve(repo)).digest('hex').slice(0, 8)}`
+    const key = `${basename(repo)}-${createHash('sha1').update(resolve(repo)).digest('hex').slice(0, 8)}`
     expect(store.root).toBe(join(home, '.local', 'share', 'z1', 'projects', key, 'z1'))
     expect(existsSync(join(store.root, '.z1-sessions'))).toBe(true)
     expect(store.list()).toEqual([])
@@ -951,7 +970,7 @@ describe('root resolution', () => {
     const second = open(cwd)
     expect(second.root).toBe(first.root)
     expect(second.list().map((entry) => entry.id)).toEqual([session.meta.id])
-    expect(readdirSync(join(cwd, 'z1', 'sessions'))).toHaveLength(1)
+    expect(readdirSync(join(cwd, '.z1', 'transcripts', 'sessions'))).toHaveLength(1)
   })
 
   test('the store recreates a deleted root', () => {

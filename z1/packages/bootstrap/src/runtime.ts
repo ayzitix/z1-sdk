@@ -128,7 +128,7 @@ export interface RunOverrides {
   tools?: ToolService
   /**
    * Skills this run exposes and lists. Defaults to discovery in this workspace
-   * (`~/.z1/skills`, `<repo>/.z1/skills`, `<workspace>/.z1/skills`) with the
+   * (user `~/.z1/skills`, repository and workspace `skills/` and `.z1/skills/`) with the
    * `~/.config/z1/skills.json` overlay applied. A caller that already built a
    * surface passes it here — the runtime then uses the *same* object for
    * `skill.load` and for `handle.skills`, which is what a graph must render.

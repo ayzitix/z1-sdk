@@ -30,21 +30,24 @@ afterAll(cleanupTrees)
 const posix = (path: string): string => path.split(sep).join('/')
 
 describe('skillRoots', () => {
-  test('three roots resolve in user, project, workspace order and a repo-root workspace collapses to two', () => {
+  test('roots resolve in precedence order and equivalent project and workspace directories collapse', () => {
     const { home, repo, workspace, env } = layout()
     const roots = skillRoots({ cwd: workspace, repoRoot: repo, env })
-    expect(roots.map((root) => root.scope)).toEqual(['user', 'project', 'workspace'])
+    expect(roots.map((root) => root.scope)).toEqual(['user', 'project', 'workspace', 'project', 'workspace'])
     expect(roots.map((root) => root.path)).toEqual([
       join(home, '.z1', 'skills'),
+      join(repo, 'skills'),
+      join(workspace, 'skills'),
       join(repo, '.z1', 'skills'),
       join(workspace, '.z1', 'skills'),
     ])
     expect(roots.every((root) => !root.exists)).toBe(true)
 
     const collapsed = skillRoots({ cwd: repo, repoRoot: repo, env })
-    expect(collapsed.map((root) => root.scope)).toEqual(['user', 'project'])
+    expect(collapsed.map((root) => root.scope)).toEqual(['user', 'project', 'project'])
     expect(collapsed.map((root) => root.path)).toEqual([
       join(home, '.z1', 'skills'),
+      join(repo, 'skills'),
       join(repo, '.z1', 'skills'),
     ])
   })
@@ -52,7 +55,7 @@ describe('skillRoots', () => {
   test('an absent repository lists no project root', () => {
     const { workspace, env } = layout()
     const roots = skillRoots({ cwd: workspace, repoRoot: undefined, env })
-    expect(roots.map((root) => root.scope)).toEqual(['user', 'workspace'])
+    expect(roots.map((root) => root.scope)).toEqual(['user', 'workspace', 'workspace'])
   })
 
   test('a workspace inside the user root is one root, labelled with the lowest scope', () => {
@@ -65,6 +68,21 @@ describe('skillRoots', () => {
 })
 
 describe('discovery', () => {
+  test('discovers plain skills in the repository and workspace, with .z1 taking precedence', () => {
+    const { repo, workspace, env } = layout()
+    const plainProject = putSkill(join(repo, 'skills', 'project-guide'), 'name: project-guide\ndescription: Project.')
+    const plainWorkspace = putSkill(join(workspace, 'skills', 'workspace-guide'), 'name: workspace-guide\ndescription: Workspace.')
+    putSkill(join(workspace, 'skills', 'dup'), 'name: dup\ndescription: Plain copy.')
+    const z1Project = putSkill(join(repo, '.z1', 'skills', 'dup'), 'name: dup\ndescription: Z1 copy.')
+    const catalog = discoverSkills({ cwd: workspace, repoRoot: repo, env })
+    expect(catalog.skills.map(({ path, scope }) => [path, scope])).toEqual([
+      [z1Project, 'project'],
+      [plainProject, 'project'],
+      [plainWorkspace, 'workspace'],
+    ])
+    expect(catalog.warnings.map((warning) => warning.code)).toEqual(['duplicate_name'])
+  })
+
   test('a duplicate name is one skill from the workspace root and one warning naming both paths', () => {
     const { home, repo, workspace, env } = layout()
     const userSkill = join(home, '.z1', 'skills', 'dup')
@@ -112,10 +130,10 @@ describe('discovery', () => {
     expect(catalog.warnings).toHaveLength(0)
   })
 
-  test('a catalog with no roots present has three exists:false roots, no skills and no warnings', () => {
+  test('a catalog with no roots present has five exists:false roots, no skills and no warnings', () => {
     const { workspace, repo, env } = layout()
     const catalog = discoverSkills({ cwd: workspace, repoRoot: repo, env })
-    expect(catalog.roots).toHaveLength(3)
+    expect(catalog.roots).toHaveLength(5)
     expect(catalog.roots.every((root) => root.exists === false)).toBe(true)
     expect(catalog.skills).toEqual([])
     expect(catalog.warnings).toEqual([])
