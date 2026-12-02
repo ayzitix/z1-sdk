@@ -290,13 +290,11 @@ describe('resolveToolGrant', () => {
     )
   })
 
-  test('the selection record rejects unknown and missing fields', () => {
+  test('defaults to enabled tools, applies exclusions and rejects unexpected fields', () => {
+    expect(resolveToolGrant(undefined, { inventory }).names).toEqual(['read', 'grep', 'web.search'])
+    expect(resolveToolGrant({ disable: ['grep'] }, { inventory }).names).toEqual(['read', 'web.search'])
     expectGrantError(
       () => resolveToolGrant({ enable: [], extra: [] }, { inventory }),
-      'invalid_tools',
-    )
-    expectGrantError(
-      () => resolveToolGrant({ disable: [] }, { inventory }),
       'invalid_tools',
     )
     expectGrantError(() => resolveToolGrant({ enable: 'read' }, { inventory }), 'invalid_tools')
@@ -358,9 +356,9 @@ describe('parseSubagentInput', () => {
   test('rejects missing, unknown and mistyped structure', () => {
     expect(() => parseSubagentInput(null)).toThrow(/must be an object/)
     expect(() => parseSubagentInput({ ...valid, extra: true })).toThrow(/unknown property/)
-    expect(() =>
-      parseSubagentInput({ description: 'd', prompt: 'p' }),
-    ).toThrow(/tools must be an object/)
+    expect(parseSubagentInput({ description: 'd', prompt: 'p' }).tools).toEqual({ enable: ['*'] })
+    expect(parseSubagentInput({ ...valid, tools: { disable: ['read'] } }).tools).toEqual({ enable: ['*'], disable: ['read'] })
+    expect(() => parseSubagentInput({ ...valid, tools: null })).toThrow(/tools must be an object/)
     expect(() =>
       parseSubagentInput({ ...valid, tools: { enable: ['read'], extra: [] } }),
     ).toThrow(/unknown property/)

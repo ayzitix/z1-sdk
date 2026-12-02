@@ -66,19 +66,20 @@ function fakeInner(): ToolService & {
 describe('subagentToolSchema', () => {
   test('declares the documented input and required fields', () => {
     expect(subagentToolSchema.name).toBe('subagent')
-    expect(subagentToolSchema.description).toContain('child agent')
+    expect(subagentToolSchema.description).toContain('subagent')
+    expect(subagentToolSchema.description).toContain('tools.disable')
 
     const parameters = asRecord(subagentToolSchema.parameters)
     expect(parameters['type']).toBe('object')
     expect(parameters['additionalProperties']).toBe(false)
-    expect(parameters['required']).toEqual(['description', 'prompt', 'tools'])
+    expect(parameters['required']).toEqual(['description', 'prompt'])
 
     const properties = asRecord(parameters['properties'])
     expect(asRecord(properties['description'])['type']).toBe('string')
     expect(asRecord(properties['prompt'])['type']).toBe('string')
 
     const tools = asRecord(properties['tools'])
-    expect(tools['required']).toEqual(['enable'])
+    expect(tools['required']).toBeUndefined()
     expect(tools['additionalProperties']).toBe(false)
     const toolProperties = asRecord(tools['properties'])
     expect(asRecord(toolProperties['enable'])['type']).toBe('array')

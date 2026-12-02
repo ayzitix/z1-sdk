@@ -128,8 +128,8 @@ export const SUBAGENT_HANDOFF_RATIO = 0.75
 export const DEFAULT_SUBAGENT_CONTEXT_WINDOW = 128_000
 
 /**
- * The model-facing input. `enable` is required: delegation never inherits the
- * parent's tool set implicitly. `disable` is applied afterwards and wins.
+ * The normalized selection. An omitted `enable` is parsed as `["*"]`.
+ * `disable` is applied afterwards and wins.
  */
 export interface SubagentToolSelection {
   readonly enable: readonly string[]
@@ -513,6 +513,8 @@ export interface SubagentToolOptions {
   /** Model used for every child run; the model-facing input cannot change it. */
   readonly model: ModelHandle
   readonly host: SubagentHost
+  /** Add host tools to a subagent run before checking and applying its grant. */
+  readonly prepareRun?: (run: SubagentRunHandle, signal: AbortSignal) => SubagentRunHandle
   /** Installed tools and the parent's effective ceiling. */
   readonly inventory: SubagentInventory
   /** Tool name; defaults to `subagent`. */

@@ -66,6 +66,7 @@ export const denyApprovalService: ApprovalService = {
 interface NormalizedOptions {
   readonly model: SubagentToolOptions['model']
   readonly host: SubagentHost
+  readonly prepareRun: SubagentToolOptions['prepareRun']
   readonly inventory: SubagentInventory
   readonly toolName: string
   readonly depth: number
@@ -318,6 +319,7 @@ function normalizeOptions(options: SubagentToolOptions): NormalizedOptions {
   return {
     model: options.model,
     host: options.host,
+    prepareRun: options.prepareRun,
     inventory: options.inventory,
     toolName,
     depth,
@@ -714,6 +716,7 @@ async function beginChild(
   parsed: ReturnType<typeof parseSubagentInput>,
   limits: NormalizedOptions,
   childRunId: string,
+  signal: AbortSignal,
 ): Promise<ChildSetup> {
   const budgets = resolveChildBudgets({
     timeBudgetMs: limits.timeBudgetMs,
@@ -744,6 +747,7 @@ async function beginChild(
   }
 
   try {
+    child = limits.prepareRun?.(child, signal) ?? child
     let listed: readonly ToolSchema[]
     try {
       listed = await child.services.tools.list()
@@ -1568,6 +1572,7 @@ async function settleChild(
 async function launch(
   input: unknown,
   options: SubagentToolOptions,
+  signal: AbortSignal,
 ): Promise<{
   readonly limits: NormalizedOptions
   readonly childRunId: string
@@ -1598,7 +1603,7 @@ async function launch(
   const reservation = limits.budget.reserve()
   const childRunId = `run_${randomUUID()}`
   try {
-    const setup = await beginChild(parsed, limits, childRunId)
+    const setup = await beginChild(parsed, limits, childRunId, signal)
     // `beginRun` succeeded: the child counts towards `maxTotal` even though it
     // is not finished yet. The active slot stays held until `finish()`.
     reservation.commit()
@@ -1661,10 +1666,11 @@ async function runForeground(
   input: unknown,
   options: SubagentToolOptions,
 ): Promise<SubagentToolResult> {
-  const launched = await launch(input, options)
+  const controller = new AbortController()
+  const signal = options.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, options.signal])
+  const launched = await launch(input, options, signal)
   try {
     const { limits, setup } = launched
-    const controller = new AbortController()
     // The host signal is read once into a local so the post-run snapshot below
     // observes the same object (the options bag is readonly, the signal is not).
     const hostSignal = limits.signal
@@ -1741,9 +1747,9 @@ async function runBackground(
   input: unknown,
   options: SubagentToolOptions,
 ): Promise<SubagentBackgroundResult> {
-  const launched = await launch(input, options)
-  const { setup } = launched
   const controller = new AbortController()
+  const launched = await launch(input, options, controller.signal)
+  const { setup } = launched
   // A background child's only "parent" is `cancel()`: the timeout, the soft
   // budget and the hand-off all abort the same controller, so the controller's
   // own flag cannot tell them apart. This flag can, and it is what makes a

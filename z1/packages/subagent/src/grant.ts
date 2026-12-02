@@ -151,16 +151,16 @@ export function parseSubagentInput(
     )
   }
 
-  const tools = input['tools']
+  const tools = input['tools'] === undefined ? {} : input['tools']
   if (!isRecord(tools)) {
     throw new SubagentError(
       'invalid_input',
-      'subagent input.tools must be an object with an "enable" array',
+      'subagent input.tools must be an object when present',
     )
   }
   rejectUnknownKeys(tools, ['enable', 'disable'], 'subagent input.tools')
 
-  const enable = tools['enable']
+  const enable = tools['enable'] === undefined ? ['*'] : tools['enable']
   if (!Array.isArray(enable)) {
     throw new SubagentError('invalid_input', 'subagent input.tools.enable must be an array')
   }
@@ -285,12 +285,7 @@ function readList(
   maxEntries: number,
 ): readonly unknown[] {
   const value = selection[key]
-  if (value === undefined) {
-    if (key === 'enable') {
-      grantFailure('invalid_tools', 'subagent tools.enable is required')
-    }
-    return []
-  }
+  if (value === undefined) return key === 'enable' ? ['*'] : []
   if (!Array.isArray(value)) {
     grantFailure('invalid_tools', `subagent tools.${key} must be an array`)
   }
@@ -354,8 +349,8 @@ function readInventory(
  * effective tool set.
  *
  * Rules:
- * - `enable` is required; `[]` means no tools; `["*"]` means the parent's whole
- *   effective set (minus the delegation tool itself).
+ * - Omitted `enable` or `["*"]` means the parent's effective set, minus the
+ *   delegation tool itself. An explicit `[]` grants no tools.
  * - Every explicit name must be installed *and* enabled for the parent.
  * - `disable` is applied afterwards; a name in both is denied and reported.
  * - A `disable` typo is an error, never a silent no-op.
@@ -368,6 +363,7 @@ export function resolveToolGrant(
   selection: unknown,
   context: ToolGrantContext,
 ): ToolGrant {
+  if (selection === undefined) selection = {}
   if (!isRecord(selection)) {
     grantFailure('invalid_tools', 'subagent tools must be an object')
   }

@@ -49,7 +49,7 @@ describe('subagentSystemPrompt', () => {
   test('explains `wait` so a child delegating later chooses the right mode', () => {
     const prompt = subagentSystemPrompt({ tools: ['read'] })
 
-    expect(prompt).toContain('runs the child in the background by default')
+    expect(prompt).toContain('runs the subagent in the background by default')
     expect(prompt).toContain('wait: true')
     // The wording is biased towards the default on purpose: a model that reads
     // "find X" as a task needing an answer blocks the user's prompt for the

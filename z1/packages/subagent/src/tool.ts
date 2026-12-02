@@ -29,11 +29,11 @@ export { restrictToolService } from './restrict.ts'
 export const subagentToolSchema: ToolSchema = {
   name: SUBAGENT_TOOL_NAME,
   description:
-    `Delegate one self-contained task to a subagent that does not see this conversation. Choose the exact tools it may use; the subagent cannot delegate further. ${SUBAGENT_WAIT_GUIDANCE} ${SUBAGENT_LAUNCH_REPORT}`,
+    `Delegate one self-contained task to a subagent that does not see this conversation. It receives the available session tools by default, with the exclusions you choose in tools.disable. The subagent cannot delegate further. ${SUBAGENT_WAIT_GUIDANCE} ${SUBAGENT_LAUNCH_REPORT}`,
   parameters: {
     type: 'object',
     additionalProperties: false,
-    required: ['description', 'prompt', 'tools'],
+    required: ['description', 'prompt'],
     properties: {
       description: {
         type: 'string',
@@ -49,21 +49,20 @@ export const subagentToolSchema: ToolSchema = {
       tools: {
         type: 'object',
         additionalProperties: false,
-        required: ['enable'],
         properties: {
           enable: {
             type: 'array',
             maxItems: MAX_SUBAGENT_TOOL_ENTRIES,
             items: { type: 'string' },
             description:
-              'Exact tool names the subagent may call. [] means no tools; ["*"] means every parent tool except `subagent` itself.',
+              'Optional exact allowlist. Omit it or use ["*"] for all available tools. [] means no tools.',
           },
           disable: {
             type: 'array',
             maxItems: MAX_SUBAGENT_TOOL_ENTRIES,
             items: { type: 'string' },
             description:
-              'Optional exact names to deny after enable. Deny wins; "*" is invalid here.',
+              'Exact names to remove from the subagent’s tool set. Exclusions take precedence over enable.',
           },
         },
       },
