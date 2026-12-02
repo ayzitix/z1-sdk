@@ -28,7 +28,7 @@ function label(name: string): string {
  * the *same* step cannot proceed without the value.
  */
 export const SUBAGENT_WAIT_GUIDANCE =
-  '`subagent` runs the child in the background by default: the call returns a run id and `status: "running"` at once, your turn ends, and the report arrives by itself in a later turn - the user does not have to type for it to arrive. Do not pass `wait: true` merely because you want the answer: launch in the background, tell the user what you started, and read the report when it arrives. Use `wait: true` only when the very next line of this same step cannot be written without the child\'s value, which is rare. Never call `subagent` twice to "check" a background child.'
+  '`subagent` runs the subagent in the background by default: the call returns a run id and `status: "running"` at once, your turn ends, and the report arrives by itself in a later turn - the user does not have to type for it to arrive. Do not pass `wait: true` merely because you want the answer: launch in the background, tell the user what you started, and read the report when it arrives. Use `wait: true` only when the very next line of this same step cannot be written without the subagent\'s result, which is rare. Never call `subagent` twice to "check" a background subagent.'
 
 /**
  * The duty that goes with a launch: say what was started and why.
@@ -43,7 +43,7 @@ export const SUBAGENT_WAIT_GUIDANCE =
  * went well.
  */
 export const SUBAGENT_LAUNCH_REPORT =
-  'Every `subagent` launch must be announced in the same step, in your own words: what the child was asked to do, why it was delegated instead of done here, and that its report will arrive on its own. A bare tool call with no sentence is a failure to report - the user sees a stopped spinner and does not know what is running. This holds for `wait: true` too: say what you asked for before the call blocks.'
+  'Every `subagent` launch must be announced in the same step, in your own words: what the subagent was asked to do, why it was delegated instead of done here, and that its report will arrive on its own. A bare tool call with no sentence is a failure to report - the user sees a stopped spinner and does not know what is running. This holds for `wait: true` too: say what you asked for before the call blocks.'
 
 /** Why a child is being asked to hand off instead of finishing its task. */
 export type SubagentStopReason = 'context' | 'time'

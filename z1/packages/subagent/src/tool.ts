@@ -29,7 +29,7 @@ export { restrictToolService } from './restrict.ts'
 export const subagentToolSchema: ToolSchema = {
   name: SUBAGENT_TOOL_NAME,
   description:
-    `Delegate one self-contained task to a child agent that does not see this conversation. Choose the exact tools it may use; the child cannot delegate further. ${SUBAGENT_WAIT_GUIDANCE} ${SUBAGENT_LAUNCH_REPORT}`,
+    `Delegate one self-contained task to a subagent that does not see this conversation. Choose the exact tools it may use; the subagent cannot delegate further. ${SUBAGENT_WAIT_GUIDANCE} ${SUBAGENT_LAUNCH_REPORT}`,
   parameters: {
     type: 'object',
     additionalProperties: false,
@@ -44,7 +44,7 @@ export const subagentToolSchema: ToolSchema = {
         type: 'string',
         maxLength: MAX_SUBAGENT_PROMPT_BYTES,
         description:
-          'Complete, self-contained task. The child does not receive the parent conversation and cannot ask questions. Runtime cap: 64 KiB UTF-8 bytes; the JSON Schema maxLength is a character hint.',
+          'Complete, self-contained task. The subagent does not receive this conversation and cannot ask questions. Runtime cap: 64 KiB UTF-8 bytes; the JSON Schema maxLength is a character hint.',
       },
       tools: {
         type: 'object',
@@ -56,7 +56,7 @@ export const subagentToolSchema: ToolSchema = {
             maxItems: MAX_SUBAGENT_TOOL_ENTRIES,
             items: { type: 'string' },
             description:
-              'Exact tool names the child may call. [] means no tools; ["*"] means every parent tool except `subagent` itself, which a child never gets.',
+              'Exact tool names the subagent may call. [] means no tools; ["*"] means every parent tool except `subagent` itself.',
           },
           disable: {
             type: 'array',
@@ -70,14 +70,14 @@ export const subagentToolSchema: ToolSchema = {
       wait: {
         type: 'boolean',
         description:
-          'Omit this. The child runs in the background: your turn ends at the launch, and the report arrives by itself in a later turn without the user typing. Pass true only when the very next line of this same step cannot be written without the child\'s value - not merely because you want the answer.',
+          'Omit this. The subagent runs in the background: your turn ends at the launch, and the report arrives by itself in a later turn without the user typing. Pass true only when the very next line of this same step cannot be written without the subagent\'s result - not merely because you want the answer.',
       },
       timeMinutes: {
         type: 'integer',
         minimum: MIN_SUBAGENT_TIME_MINUTES,
         maximum: MAX_SUBAGENT_TIME_MINUTES,
         description:
-          `Optional wall-clock cap for this child, in whole minutes (${String(MIN_SUBAGENT_TIME_MINUTES)}-${String(MAX_SUBAGENT_TIME_MINUTES)}). Omit it to use the host budget. Use it when this delegation must be quick: a lookup or a single-file edit. When the cap is reached the child stops taking new work, writes a short hand-off report, and you get \`partial\` with that report. It can only lower the host budget, never raise it.`,
+          `Optional wall-clock cap for this subagent, in whole minutes (${String(MIN_SUBAGENT_TIME_MINUTES)}-${String(MAX_SUBAGENT_TIME_MINUTES)}). Omit it to use the host budget. Use it when this delegation must be quick: a lookup or a single-file edit. When the cap is reached the subagent stops taking new work, writes a short hand-off report, and you get \`partial\` with that report. It can only lower the host budget, never raise it.`,
       },
     },
   },
