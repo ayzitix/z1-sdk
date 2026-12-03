@@ -216,6 +216,7 @@ const chat = defineNode({
     dataPort('toolCalls', z.array(toolCallSchema)),
     dataPort('usage', z.record(z.string(), jsonValue)),
     dataPort('hasToolCalls', z.boolean()),
+    dataPort('stopReason', z.enum(['stop', 'tool_calls', 'length', 'error'])),
     // A chat turn is a normal flow step, so it can carry the spine forward.
     flowPort('out'),
   ],
@@ -275,6 +276,7 @@ const chat = defineNode({
       toolCalls: asJson([...result.toolCalls]),
       usage: result.usage === undefined ? {} : asJson(result.usage),
       hasToolCalls: result.toolCalls.length > 0,
+      stopReason: result.stopReason,
       out: true,
     }
   },

@@ -711,7 +711,7 @@ export class BackgroundTasks {
    * Spawn a task and return its first snapshot.
    *
    * Spawned exactly like `process.run`: argv only, `shell: false`,
-   * `detached: true` for its own process group, `windowsHide: true`, stdin
+   * a separate process group on POSIX, `windowsHide: true`, stdin
    * `/dev/null`, and the environment from `baseProcessEnv` — the same one
    * allow-list a `shell` call gets, so a locale-dependent build cannot behave
    * differently depending on which tool started it.
@@ -813,10 +813,9 @@ export class BackgroundTasks {
         cwd,
         env,
         shell: false,
-        // Own process group: a dev server's children die with one group signal.
-        detached: true,
-        // Same reason as `process.run`: without it Windows opens a console
-        // window for the child, and a background process is supposed to be unseen.
+        // Windows uses taskkill /T. Detaching there overrides the console
+        // suppression requested by windowsHide.
+        detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })

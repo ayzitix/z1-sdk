@@ -28,6 +28,8 @@ describe('z1.llm nodes', () => {
     expect(
       events.some((event) => event.type === 'node.stream' && event.port === 'text'),
     ).toBe(true)
+    expect(events.find((event) => event.type === 'node.completed' && event.nodeId === 'chat1'))
+      .toMatchObject({ outputs: { stopReason: 'stop' } })
 
     const call = services.chatCalls[0]
     expect(call?.model).toEqual({ provider: 'mock', model: 'mock-1' })
