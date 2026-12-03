@@ -3,9 +3,8 @@
  *
  * One tool sits next to the tools a run already has: the model asks for a tool
  * in plain language, and the answer is a reviewed, built, smoke-tested
- * **proposal** with a capability summary a person can approve. Installation is
- * never part of the tool — `z1 tool install <projectDir>` is the human step,
- * and keeping it out of the model's reach is the whole approval story.
+ * **proposal** with a capability summary a person can approve. Interactive
+ * hosts may also expose the separately confirmed install tool.
  *
  * Everything the model sends is validated here by hand, in the shape the other
  * tool services refuse in (`tool-gate.ts`, `tool-composite.ts`): a structured
@@ -22,11 +21,13 @@ import type { ToolMutation, ToolService } from '@z1/runtime'
 
 import { ToolCreatorError, ToolCreatorUnavailableError, toolCreatorErrorTap } from './errors.ts'
 import type { ToolCreatorErrorTap } from './errors.ts'
+import { TOOL_INSTALL_NAME, toolInstallSchema } from './install-session.ts'
+import type { ToolInstallSession } from './install-session.ts'
 import { loadToolCreatorPort } from './port.ts'
 import { toolInstallNext } from './types.ts'
 import type { ToolCreationRequest, ToolCreatorPort, ToolGenerate, ToolProposalSummary } from './types.ts'
 
-/** The one tool this decorator adds. */
+/** The name reserved for drafting a tool. */
 export const TOOL_CREATE_NAME = 'tool.create'
 
 /**
@@ -60,7 +61,7 @@ export type ToolCreatorLogLevel = 'debug' | 'info' | 'warn' | 'error'
 
 /** What the decorator needs from its host. */
 export interface ToolCreatorServiceOptions {
-  /** The tools the agent already has; every call not named `tool.create` goes here. */
+  /** The tools the agent already has. */
   inner: ToolService
   /** The workspace a proposal's smoke test runs against. */
   workspace: string
@@ -68,19 +69,21 @@ export interface ToolCreatorServiceOptions {
   port?: ToolCreatorPort | Promise<ToolCreatorPort>
   /** Injected by the host; the same hook `createToolCreator` takes. */
   generate?: ToolGenerate
-  /**
-   * Handed to the port's `install` by a host that installs explicitly. The
-   * service never installs, so it never reads this.
-   */
+  /** Account label for an interactive approval record. */
   approvedBy?: string
+  installSession?: ToolInstallSession
   log?: (level: ToolCreatorLogLevel, message: string, data?: Json) => void
 }
 
 /** Model-facing declaration of `tool.create`. Runtime validation is stricter. */
 export const toolCreateSchema: ToolSchema = {
   name: TOOL_CREATE_NAME,
-  description:
-    'Create a z1 tool from a plain-language request. The z2q creator writes the source, reviews it, retries with the exact issues, builds the project and smoke-tests it, then returns a proposal: name, version, sha256, what it may touch, its risk class and the next step. The smoke test already ran the new tool once per example in this workspace with exactly the capabilities it declares, including any declared host and environment variable — nothing is installed, and a person installs the proposal with `z1 tool install <projectDir>` (the same CLI is `z1-tool` inside the z2q checkout) after reading the capability lines.',
+  description: [
+    'Draft a Z1 tool. Specify its inputs and defaults, the JSON it should return, and any file, network, or process access it needs.',
+    'A clock can be requested with {"name":"tool.clock","purpose":"Return UTC time as ISO 8601 or Unix seconds. Default to ISO.","examples":[{},{"format":"unix"}]}.',
+    'Each entry in examples is an argument object used to call the new tool. Supply an example with all required inputs, or omit examples when {} is valid.',
+    'Z1 reviews and builds the proposal, smoke-tests tools with no external grants, and reports the requested permissions. If the user wants installation, use tool.install and its confirmation prompt when available. If unavailable, give the user the manual command to run themselves.',
+  ].join(' '),
   parameters: {
     type: 'object',
     additionalProperties: false,
@@ -95,13 +98,13 @@ export const toolCreateSchema: ToolSchema = {
       purpose: {
         type: 'string',
         maxLength: MAX_TOOL_CREATE_PURPOSE_LENGTH,
-        description: 'One or two sentences: what the tool must do, and what it returns.',
+        description: 'Describe what the tool does, which inputs are required, defaults, and the JSON it returns. Include units or time zone when relevant.',
       },
       examples: {
         type: 'array',
-        items: {},
+        items: { type: 'object', additionalProperties: true },
         description:
-          'Optional sample inputs, one string or object each. The smoke test runs one call per entry.',
+          'Optional array of argument objects matching the new tool schema, such as [{},{"format":"unix"}] for a clock. Each object is a smoke-test input.',
       },
     },
   },
@@ -124,7 +127,7 @@ export function toolCreatorEnabled(env: Record<string, string | undefined> = pro
 }
 
 /**
- * Wrap a tool service with `tool.create`.
+ * Wrap a tool service with `tool.create` and optional interactive installation.
  *
  * `list()` appends the schema to the inner inventory in the inner order, drops
  * an inner row already named `tool.create` so the name appears once, and
@@ -134,7 +137,7 @@ export function toolCreatorEnabled(env: Record<string, string | undefined> = pro
  * `Z1_TOOL_SDK_PATH` when it is not there.
  */
 export function createToolCreatorService(options: ToolCreatorServiceOptions): ToolService {
-  const { inner, workspace, generate, log } = options
+  const { inner, workspace, generate, log, installSession } = options
   const injected = options.port
   // Absolute, so a checkpoint store whose workspace is not this one refuses the
   // path instead of capturing the same relative name in a different tree.
@@ -177,8 +180,9 @@ export function createToolCreatorService(options: ToolCreatorServiceOptions): To
       // a provider refuses a duplicate function name and the whole request with
       // it, which would turn a shadowing into a failed run.
       return [
-        ...current.filter((schema) => schema.name !== TOOL_CREATE_NAME),
+        ...current.filter((schema) => schema.name !== TOOL_CREATE_NAME && schema.name !== TOOL_INSTALL_NAME),
         toolCreateSchema,
+        ...(installSession === undefined ? [] : [toolInstallSchema]),
       ]
     },
 
@@ -190,11 +194,23 @@ export function createToolCreatorService(options: ToolCreatorServiceOptions): To
     // there, because this layer cannot promise to restore files it did not name.
     // Every other name is `inner`'s to declare.
     async mutations(name: string, args: Json): Promise<readonly ToolMutation[]> {
+      if (name === TOOL_INSTALL_NAME) return []
       if (name !== TOOL_CREATE_NAME) return (await inner.mutations?.(name, args)) ?? []
       return [{ path: proposalsDir, op: 'mkdir' }]
     },
 
     async call(name: string, args: Json): Promise<Json> {
+      if (name === TOOL_INSTALL_NAME) {
+        if (installSession === undefined) {
+          throw new ToolCreatorError('install_failed', 'tool.install requires an interactive host')
+        }
+        try {
+          return await installSession.call(args)
+        } catch (error) {
+          if (error instanceof ToolCreatorError) throw error
+          throw new ToolCreatorError('install_failed', error instanceof Error ? error.message : String(error), { cause: error })
+        }
+      }
       if (name !== TOOL_CREATE_NAME) return await inner.call(name, args)
 
       const request = parseRequest(args)
@@ -221,7 +237,11 @@ export function createToolCreatorService(options: ToolCreatorServiceOptions): To
         'info',
         `tool create: proposal "${summary.name}" ${summary.version} at ${summary.projectDir} (attempts ${String(summary.attempts)}, risk ${summary.capabilities.risk})`,
       )
-      return proposalJson(summary)
+      const install = port.installProposal?.bind(port)
+      const proposalId = install === undefined ? undefined : installSession?.register(summary, () =>
+        install(summary, { approvedBy: options.approvedBy ?? 'interactive user' }),
+      )
+      return proposalJson(summary, proposalId)
     },
   }
 }
@@ -241,6 +261,9 @@ function parseRequest(args: Json): ToolCreationRequest {
     throw invalid('"name" must be a string shaped like "tool.<slug>"')
   }
   const name = rawName.trim()
+  if (name === TOOL_INSTALL_NAME || name === TOOL_CREATE_NAME) {
+    throw invalid(`"${name}" is reserved for Z1`)
+  }
   if (!TOOL_NAME_PATTERN.test(name) || name.length > MAX_TOOL_CREATE_NAME_LENGTH) {
     throw invalid(
       `"name" must be "tool.<slug>" — lowercase letters, digits and dashes after "tool.", at most ${String(MAX_TOOL_CREATE_NAME_LENGTH)} characters — got ${JSON.stringify(rawName)}`,
@@ -264,18 +287,18 @@ function parseRequest(args: Json): ToolCreationRequest {
   const rawExamples = args['examples']
   if (rawExamples === undefined) return { name, purpose }
   if (!Array.isArray(rawExamples)) {
-    throw invalid('"examples" must be an array of sample inputs')
+    throw invalid('"examples" must be an array of argument objects, for example [{ "format": "iso" }]')
   }
   for (const [index, example] of rawExamples.entries()) {
-    if (!isJsonValue(example)) {
-      throw invalid(`"examples[${String(index)}]" must be a JSON value`)
+    if (!isRecord(example) || !isJsonValue(example)) {
+      throw invalid(`"examples[${String(index)}]" must be a JSON argument object, for example { "format": "iso" }`)
     }
   }
   return { name, purpose, examples: [...rawExamples] }
 }
 
-/** The summary as the JSON a tool result carries, with `next` always the command. */
-function proposalJson(summary: ToolProposalSummary): Json {
+/** The model gets a proposal ID only when the host supports interactive installation. */
+function proposalJson(summary: ToolProposalSummary, proposalId: string | undefined): Json {
   return {
     name: summary.name,
     version: summary.version,
@@ -285,6 +308,7 @@ function proposalJson(summary: ToolProposalSummary): Json {
     history: summary.history.map((attempt) => [...attempt]),
     smoke: {
       ok: summary.smoke.ok,
+      ...(summary.smoke.skipped === undefined ? {} : { skipped: summary.smoke.skipped }),
       runs: summary.smoke.runs.map((run) => ({
         ok: run.ok,
         denied: run.denied,
@@ -292,7 +316,10 @@ function proposalJson(summary: ToolProposalSummary): Json {
       })),
     },
     capabilities: { lines: [...summary.capabilities.lines], risk: summary.capabilities.risk },
-    next: toolInstallNext(summary.projectDir),
+    ...(proposalId === undefined ? {} : { proposalId }),
+    next: proposalId === undefined
+      ? toolInstallNext(summary.projectDir)
+      : 'If tool.install is available and the user requested installation, call it with this proposalId for terminal approval and automatic restart.',
   }
 }
 

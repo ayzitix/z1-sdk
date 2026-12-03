@@ -25,6 +25,8 @@ export {
   toolCreatorEnabled,
 } from './service.ts'
 export type { ToolCreatorLogLevel, ToolCreatorServiceOptions } from './service.ts'
+export { createToolInstallSession, TOOL_INSTALL_NAME } from './install-session.ts'
+export type { ToolInstallSession } from './install-session.ts'
 export { toolInstallCommand, toolInstallNext } from './types.ts'
 export type {
   ToolCreationRequest,

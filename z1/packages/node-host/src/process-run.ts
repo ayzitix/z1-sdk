@@ -9,10 +9,8 @@
  * `stdout`/`stderr` strings are only a convenience for callers that do not care
  * about order.
  *
- * The child is spawned `detached` and owned by its own process group, so a
- * deadline signals the whole tree: SIGTERM, a short grace, then SIGKILL on
- * POSIX, and `taskkill /T` followed by `taskkill /T /F` on Windows, where a
- * plain kill reaches the leader only. The same pair ends an aborted run.
+ * Deadlines and cancellation target the whole tree: a detached process group
+ * on POSIX and `taskkill /T` followed by `taskkill /T /F` on Windows.
  *
  * The result is built from the child's `exit`, not from `close`: `close` also
  * waits for the stdio pipes to close, and a grandchild that inherited them can
@@ -648,13 +646,9 @@ export function runProcess(
       cwd: options.cwd,
       env: options.env,
       shell: false,
-      // Own process group: a timeout can signal the whole tree, and the group
-      // is swept for orphans once the leader exits.
-      detached: true,
-      // On Windows `detached` alone allocates a console *window* for the child,
-      // so every tool call flashed one on the user's screen. The process group
-      // still works with the window hidden: the tool's output comes back
-      // through the pipes, and cancellation still signals the whole tree.
+      // POSIX uses process groups for cleanup. Windows uses taskkill /T, and
+      // leaving the child attached lets windowsHide start it without a console.
+      detached: process.platform !== 'win32',
       windowsHide: true,
       windowsVerbatimArguments: options.windowsVerbatimArguments === true,
       stdio: [options.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],

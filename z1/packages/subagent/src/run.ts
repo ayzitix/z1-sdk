@@ -273,7 +273,7 @@ function normalizeOptions(options: SubagentToolOptions): NormalizedOptions {
   // lower. `resolveChildBudgets` fills it in.
   const timeoutMs =
     options.timeoutMs === undefined ? undefined : integerOption(options.timeoutMs, 'timeoutMs', 1)
-  const timeBudgetMs = integerOption(
+  const timeBudgetMs = options.timeBudgetMs === null ? Infinity : integerOption(
     options.timeBudgetMs ?? DEFAULT_SUBAGENT_TIME_BUDGET_MS,
     'timeBudgetMs',
     1,
@@ -375,7 +375,7 @@ export function resolveChildBudgets(
   // a shorter leash on this child alone.
   const requested = input.timeMinutes === undefined ? undefined : input.timeMinutes * 60_000
   const timeBudgetMs =
-    requested === undefined ? input.timeBudgetMs : Math.min(requested, input.timeBudgetMs)
+    requested === undefined || input.timeBudgetMs === Infinity ? input.timeBudgetMs : Math.min(requested, input.timeBudgetMs)
   const timeoutMs =
     input.timeoutMs ?? Math.max(1, timeBudgetMs + DEFAULT_SUBAGENT_REPORT_GRACE_MS)
   return { timeBudgetMs, timeoutMs }
@@ -946,15 +946,15 @@ async function runChildGraph(
    * the timeout wins (see `resolveChildBudgets`), because an absolute bound is not
    * renegotiable.
    */
-  const budgetTimer = setTimeout(() => {
+  const budgetTimer = Number.isFinite(setup.timeBudgetMs) ? setTimeout(() => {
     if (timedOut) return
     stopCause ??= 'time'
     controller.abort()
-  }, setup.timeBudgetMs)
-  const timer = setTimeout(() => {
+  }, setup.timeBudgetMs) : undefined
+  const timer = Number.isFinite(setup.timeoutMs) ? setTimeout(() => {
     timedOut = true
     controller.abort()
-  }, setup.timeoutMs)
+  }, setup.timeoutMs) : undefined
   let result: RunResult | undefined
   // Ledger awareness: a host journal that refuses `run.started` leaves no
   // row a terminal event could attach to (`SqliteJournal` rejects appends to

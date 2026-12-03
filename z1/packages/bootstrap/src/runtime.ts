@@ -64,6 +64,7 @@ import {
   type ToolService,
 } from '@z1/runtime'
 import { createToolCreatorService, toolCreatorEnabled } from '@z1/tool-creator'
+import type { ToolInstallSession } from '@z1/tool-creator'
 
 import { withBackgroundNotices } from './background-notice.ts'
 import { loadCassette } from './cassette.ts'
@@ -125,6 +126,8 @@ export interface RunOverrides {
    * `tool.create` reports `model_unavailable` rather than guessing a provider.
    */
   model?: ModelHandle
+  /** Optional interactive approval and restart path for tool proposals. */
+  toolInstall?: ToolInstallSession
   tools?: ToolService
   /**
    * Skills this run exposes and lists. Defaults to discovery in this workspace
@@ -878,7 +881,8 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
         // default, like `tool.create`: a tool a person installed by hand is the
         // point of the feature. `Z1_INSTALLED_TOOLS=0` hands the run the very
         // same instance it had.
-        const withInstalledTools = installedToolsEnabled(config.env)
+        const loadInstalledTools = installedToolsEnabled(config.env)
+        const withInstalledTools = loadInstalledTools
           ? createInstalledToolService({
               inner: withDiagnostics,
               workspace: config.cwd,
@@ -983,6 +987,7 @@ export async function createRuntime(config: RuntimeConfig): Promise<Runtime> {
               workspace: config.cwd,
               log: serviceLog,
               ...(toolGenerate === undefined ? {} : { generate: toolGenerate }),
+              ...(!loadInstalledTools || overrides.toolInstall === undefined ? {} : { installSession: overrides.toolInstall }),
             })
           : withSkills
         // Checkpoints sit directly inside the hooks: they must see every name

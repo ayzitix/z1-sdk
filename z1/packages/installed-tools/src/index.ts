@@ -13,6 +13,7 @@ export type {
   Z2qModule,
   Z2qRuntime,
   Z2qRuntimeOptions,
+  Z2qToolInstallation,
   Z2qToolPackage,
 } from './port.ts'
 export {

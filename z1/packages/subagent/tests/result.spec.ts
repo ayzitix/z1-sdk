@@ -22,7 +22,6 @@ import type { LlmService, RunEvent } from '@z1/runtime'
 import {
   contextLimitDetail,
   createSubagentTool,
-  MAX_SUBAGENT_RESULT_TEXT,
   neutraliseChildText,
   resultText,
   timeLimitDetail,
@@ -134,24 +133,15 @@ describe('result text contract', () => {
     expect(text.text).toContain('I looked at three files and then')
   })
 
-  test('a long child text is truncated and marked, never silently cut', () => {
-    // A realistic long answer: many distinct lines, not one repeated glyph, so
-    // "much shorter than the source" is a meaningful claim.
+  test('a long subagent report reaches the parent in full', () => {
     const lines = Array.from({ length: 400 }, (_, index) => `line ${String(index)}: the parser handled case ${String(index)}`)
     const long = lines.join('\n')
     expect(long.length).toBeGreaterThan(5_000)
     const text = resultText({ runId: 'run_t', status: 'completed', output: long })
 
-    expect(text.body?.truncated).toBe(true)
-    expect(text.text).toContain('[truncated]')
-    // Truncation removed most of the source. Without `truncateText` the body
-    // would carry the whole 5 KB+ answer and both bounds below fail.
-    const bodyLength = text.body?.text.length ?? 0
-    expect(bodyLength).toBeLessThanOrEqual(MAX_SUBAGENT_RESULT_TEXT)
-    expect(bodyLength).toBeLessThan(long.length / 2)
-    expect(text.text.length).toBeLessThan(MAX_SUBAGENT_RESULT_TEXT + 300)
-    // The retained text is the *start* of the answer, not a random slice.
-    expect(text.body?.text.startsWith('line 0: the parser handled case 0')).toBe(true)
+    expect(text.body?.truncated).toBe(false)
+    expect(text.body?.text).toBe(long)
+    expect(text.text).toContain(lines.at(-1))
   })
 
   test('a failure with no text says so instead of printing nothing', () => {

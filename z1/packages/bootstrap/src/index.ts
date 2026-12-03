@@ -46,6 +46,8 @@ export type {
 export { CassetteExportError, exportCassette, loadCassette } from './cassette.ts'
 export { builtinRegistry, createRuntime } from './runtime.ts'
 export type { RunHandle, RunOverrides, Runtime } from './runtime.ts'
+export { createToolInstallSession } from '@z1/tool-creator'
+export type { ToolInstallSession } from '@z1/tool-creator'
 // A run's skills: the caller renders `handle.skills.skills` as the prompt
 // section and cannot build a section for a run that has no `skill.load`.
 export { createSkillSurface, discoverSkills, emptySkillSurface, renderSkillResult } from '@z1/skills'

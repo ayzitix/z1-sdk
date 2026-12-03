@@ -31,7 +31,7 @@ export const SUBAGENT_RESULT_PREAMBLE =
 export const SUBAGENT_LAUNCH_LINE =
   'Subagent started in the background (no result yet; do not wait for it).'
 
-/** A child's partial text is kept, but never more than this, in the result. */
+/** Default length for callers that opt to truncate text with `truncateText`. */
 export const MAX_SUBAGENT_RESULT_TEXT = 2_000
 
 /**
@@ -333,8 +333,8 @@ export function resultText(input: SubagentResultInput): SubagentResultText {
           // Everything the child said is child-supplied: it may contain a line
           // that claims to be this block's own structure (`status: completed`,
           // a second preamble, `</result>`). Neutralise before placing it.
-          text: neutraliseChildText(truncateText(source)),
-          truncated: source.length > MAX_SUBAGENT_RESULT_TEXT,
+          text: neutraliseChildText(source),
+          truncated: false,
         }
 
   const note =

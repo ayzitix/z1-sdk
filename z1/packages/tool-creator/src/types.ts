@@ -27,7 +27,7 @@ export interface ToolCreationRequest {
   name: string
   /** One or two sentences: what the tool must do. */
   purpose: string
-  /** Optional sample inputs the smoke test runs. */
+  /** Optional JSON argument objects used as smoke-test inputs. */
   examples?: Json[]
 }
 
@@ -62,7 +62,7 @@ export interface ToolProposalSummary {
   attempts: number
   /** What each rejected attempt was told to fix, one array per attempt. */
   history: string[][]
-  smoke: { ok: boolean; runs: ToolProposalRun[] }
+  smoke: { ok: boolean; runs: ToolProposalRun[]; skipped?: 'capabilities' }
   /** Human sentences for an approval prompt, and its risk class. */
   capabilities: { lines: string[]; risk: ToolProposalRisk }
   /** Always the next step, never performed here. */
@@ -72,10 +72,8 @@ export interface ToolProposalSummary {
 /**
  * The seam the service calls through.
  *
- * `propose` is the whole feature: it asks for a tool, gets one reviewed, built
- * and smoke-tested, and returns the summary. `install` exists for a host that
- * installs on a person's explicit instruction; the service never calls it, and
- * neither does `tool.create`.
+ * The path-based installer requires a previously captured hash. Interactive
+ * hosts use installProposal to bind the full proposal and its permissions.
  */
 export interface ToolCreatorPort {
   propose(
@@ -84,6 +82,11 @@ export interface ToolCreatorPort {
   ): Promise<ToolProposalSummary>
   install(
     proposalDir: string,
+    options: { expectSha256: string; approvedBy?: string },
+  ): Promise<{ path: string; name: string; version: string }>
+  /** Install the exact proposal returned by this port after a host approval. */
+  installProposal?(
+    proposal: ToolProposalSummary,
     options: { approvedBy?: string },
   ): Promise<{ path: string; name: string; version: string }>
 }

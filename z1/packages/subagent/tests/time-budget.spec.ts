@@ -41,6 +41,16 @@ const args = {
  * the abort and the report turn all interact, and constants cannot prove it.
  */
 describe('the soft time budget', () => {
+  test('unlimited runs ignore a model-supplied time budget', async () => {
+    const { timeBudgetMs, timeoutMs } = resolveChildBudgets({ timeBudgetMs: Infinity, timeMinutes: 1 })
+    expect(timeBudgetMs).toBe(Infinity)
+    expect(timeoutMs).toBe(Infinity)
+    const host = createFakeHost({ tools: [schema('read')], llm: staticLlm('Finished.').llm })
+    const tool = createSubagentTool({ model, host, inventory, timeBudgetMs: null })
+    const result = await tool.call({ ...args, timeMinutes: 1 })
+    expect(result.status).toBe('completed')
+    expect(result.output).toBe('Finished.')
+  })
   test('ends the run with one report: partial/time_limit', async () => {
     const child = workingLlm({ delayMs: 5, report: 'Done: read 4 files.' })
     const journal = createTestJournal()

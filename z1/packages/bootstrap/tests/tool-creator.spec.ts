@@ -6,7 +6,7 @@ import type { ChatRequest, ChatResult, Json, ModelHandle } from '@z1/node'
 import type { ApprovalService, LlmService } from '@z1/runtime'
 import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest'
 
-import { createRuntime, loadRuntimeConfig, type Runtime } from '../src/index.ts'
+import { createRuntime, createToolInstallSession, loadRuntimeConfig, type Runtime } from '../src/index.ts'
 
 /**
  * `tool.create` through the composition root.
@@ -46,8 +46,12 @@ export function createToolCreator(options) {
         source: source,
       }
     },
+    async install(proposal) {
+      return { path: '/installed/' + proposal.manifest.name, ...proposal.manifest }
+    },
   }
 }
+export const createAgentToolCreator = createToolCreator
 `
 
 let root: string
@@ -181,6 +185,29 @@ test('the tool is present by default and gone when the switch says off', async (
     expect(llm.requests).toEqual([])
   } finally {
     await handle.dispose()
+  }
+})
+
+test('the interactive host can approve a proposal from a previous turn', async () => {
+  vi.stubEnv('Z1_TOOL_SDK_PATH', fakeSdk)
+  const runtime = await makeRuntime({})
+  const confirm = vi.fn(async () => true)
+  const onInstalled = vi.fn()
+  const toolInstall = createToolInstallSession({ confirm, onInstalled })
+  const create = await runtime.beginRun({ approval, llm: fakeLlm(), model: MODEL, toolInstall })
+  const summary = asRecord(await create.services.tools.call('tool.create', TOOL_REQUEST))
+  await create.dispose()
+  const install = await runtime.beginRun({ approval, toolInstall })
+  try {
+    expect((await install.services.tools.list()).map(schema => schema.name)).toContain('tool.install')
+    expect(asRecord(await install.services.tools.call('tool.install', { proposalId: summary['proposalId'] ?? null })))
+      .toMatchObject({ status: 'installed', name: 'tool.find-todos' })
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      name: 'tool.find-todos', capabilities: { lines: ['Reads workspace files matching "**/*".'], risk: 'read-only' },
+    }))
+    expect(onInstalled).toHaveBeenCalledOnce()
+  } finally {
+    await install.dispose()
   }
 })
 

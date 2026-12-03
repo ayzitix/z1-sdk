@@ -7,9 +7,11 @@ import type { Json } from '@z1/node'
 
 import {
   TOOL_CREATE_NAME,
+  TOOL_INSTALL_NAME,
   ToolCreatorError,
   ToolCreatorUnavailableError,
   createToolCreatorService,
+  createToolInstallSession,
   toolCreateSchema,
 } from '../src/index.ts'
 import { asRecord, fakeInner, fakePort, foreignError, proposal } from './fakes.ts'
@@ -100,6 +102,57 @@ describe('createToolCreatorService', () => {
     expect(port.installs).toEqual([])
   })
 
+  test('rejects foreign IDs and restarts only after an approved install finishes', async () => {
+    const port = fakePort()
+    const decision = Promise.withResolvers<boolean>()
+    const confirm = vi.fn(() => decision.promise)
+    const onInstalled = vi.fn()
+    const options = { inner: fakeInner([]), workspace: WORKSPACE, port }
+    const service = createToolCreatorService({
+      ...options, installSession: createToolInstallSession({ confirm, onInstalled }),
+    })
+    const otherChat = createToolCreatorService({
+      ...options, installSession: createToolInstallSession({ confirm, onInstalled }),
+    })
+    const result = asRecord(await service.call(TOOL_CREATE_NAME, {
+      name: 'tool.find-todos', purpose: 'Find TODOs.',
+    }))
+    const args = { proposalId: result['proposalId'] ?? null }
+    const headless = createToolCreatorService(options)
+    expect((await headless.list()).map(schema => schema.name)).not.toContain(TOOL_INSTALL_NAME)
+    await expect(headless.call(TOOL_INSTALL_NAME, args)).rejects.toThrow(/interactive host/)
+    await expect(otherChat.call(TOOL_INSTALL_NAME, args)).rejects.toThrow(/no pending proposal/)
+    await expect(service.call(TOOL_INSTALL_NAME, { ...args, path: '/other' })).rejects.toThrow(/only a proposalId/)
+    const installing = service.call(TOOL_INSTALL_NAME, args)
+    await expect(service.call(TOOL_INSTALL_NAME, args)).rejects.toThrow(/no pending proposal/)
+    expect(port.installs).toHaveLength(0)
+    expect(onInstalled).not.toHaveBeenCalled()
+    decision.resolve(true)
+    expect(await installing).toMatchObject({ status: 'installed' })
+    expect(port.installs).toHaveLength(1)
+    expect(onInstalled).toHaveBeenCalledOnce()
+  })
+
+  test('a declined or failed install leaves restarts untouched', async () => {
+    const port = fakePort()
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const onInstalled = vi.fn()
+    const service = createToolCreatorService({
+      inner: fakeInner([]), workspace: WORKSPACE,
+      port: { ...port, installProposal: async () => { throw new Error('bundle changed') } },
+      installSession: createToolInstallSession({ confirm, onInstalled }),
+    })
+    const draft = async () => {
+      const result = asRecord(await service.call(TOOL_CREATE_NAME, {
+        name: 'tool.find-todos', purpose: 'Find TODOs.',
+      }))
+      return { proposalId: result['proposalId'] ?? null }
+    }
+    expect(await service.call(TOOL_INSTALL_NAME, await draft())).toMatchObject({ status: 'declined' })
+    await expect(service.call(TOOL_INSTALL_NAME, await draft())).rejects.toThrow('bundle changed')
+    expect(onInstalled).not.toHaveBeenCalled()
+  })
+
   test('a promised port is awaited like an injected one', async () => {
     const port = fakePort()
     const service = createToolCreatorService({
@@ -152,6 +205,15 @@ describe('createToolCreatorService', () => {
     expect(error).toBeInstanceOf(ToolCreatorError)
     expect((error as ToolCreatorError).code).toBe('invalid_request')
     expect((error as Error).message.startsWith('invalid_request: ')).toBe(true)
+    expect(port.proposals).toEqual([])
+  })
+
+  test('explains the argument object format for a string sample', async () => {
+    const port = fakePort()
+    const service = createToolCreatorService({ inner: fakeInner([]), workspace: WORKSPACE, port })
+    await expect(service.call(TOOL_CREATE_NAME, {
+      name: 'tool.clock', purpose: 'Return UTC time.', examples: ['iso'],
+    })).rejects.toThrow(/examples\[0\].*\{ "format": "iso" \}/)
     expect(port.proposals).toEqual([])
   })
 
@@ -251,11 +313,8 @@ describe('createToolCreatorService', () => {
 describe('toolCreateSchema', () => {
   test('advertises exactly the three arguments parseRequest accepts', () => {
     expect(toolCreateSchema.name).toBe(TOOL_CREATE_NAME)
-    expect(toolCreateSchema.description).toContain('nothing is installed')
-    // The smoke test is real execution with the declared grants, and the model
-    // is the one who tells the user what happened: the description has to say so.
-    expect(toolCreateSchema.description).toContain('smoke test already ran the new tool')
-    expect(toolCreateSchema.description).toContain('any declared host and environment variable')
+    expect(toolCreateSchema.description).toContain('smoke-tests tools with no external grants')
+    expect(toolCreateSchema.description).toContain('use tool.install and its confirmation prompt')
     const properties = asRecord(toolCreateSchema.parameters['properties'] ?? null)
     expect(Object.keys(properties)).toEqual(['name', 'purpose', 'examples'])
     expect(asRecord(toolCreateSchema.parameters)['required']).toEqual(['name', 'purpose'])

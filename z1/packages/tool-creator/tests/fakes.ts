@@ -87,7 +87,7 @@ export function fakePort(
 ): FakePort {
   const proposals: PortProposalCall[] = []
   const installs: PortInstallCall[] = []
-  return {
+  const port: FakePort = {
     proposals,
     installs,
     async propose(request, call): Promise<ToolProposalSummary> {
@@ -102,7 +102,11 @@ export function fakePort(
       })
       return { path: `/tools/${proposalDir}`, name: 'tool.find-todos', version: '0.1.0' }
     },
+    installProposal(summary, call) {
+      return port.install(summary.projectDir, { ...call, expectSha256: summary.sha256 })
+    },
   }
+  return port
 }
 
 /**

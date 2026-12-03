@@ -95,6 +95,14 @@ export interface Z2qModule {
   /** Re-hashes the bundle against `approval.json`; the highest version by default. */
   loadInstalledTool(toolsDir: string, name: string, version?: string): Promise<Z2qToolPackage>
   createToolRuntime(options: Z2qRuntimeOptions): Promise<Z2qRuntime>
+  inspectToolInstallation?(workspace: string, name: string): Promise<Z2qToolInstallation | undefined>
+  uninstallTool?(workspace: string, installation: Z2qToolInstallation): Promise<void>
+}
+
+export interface Z2qToolInstallation {
+  readonly name: string
+  readonly path: string
+  readonly versions: readonly { version: string; sha256: string; installedAt: string }[]
 }
 
 /** Where the loader should look; absent fields fall through to the defaults. */
@@ -151,6 +159,11 @@ export async function loadZ2q(options: Z2qLoadOptions = {}): Promise<Z2qModule> 
   const loaded: Z2qModule = {
     createToolRuntime: readExport<Z2qCreateToolRuntime>(runtime, 'createToolRuntime'),
     loadInstalledTool: readExport<Z2qLoadInstalledTool>(root, 'loadInstalledTool'),
+  }
+  if (typeof root === 'object' && root !== null && 'inspectToolInstallation' in root && 'uninstallTool' in root &&
+      typeof root.inspectToolInstallation === 'function' && typeof root.uninstallTool === 'function') {
+    loaded.inspectToolInstallation = readExport<NonNullable<Z2qModule['inspectToolInstallation']>>(root, 'inspectToolInstallation')
+    loaded.uninstallTool = readExport<NonNullable<Z2qModule['uninstallTool']>>(root, 'uninstallTool')
   }
   modules.set(entries.root, loaded)
   return loaded

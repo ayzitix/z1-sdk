@@ -17,8 +17,7 @@
  * @module @z1/tool-creator/port
  */
 
-import { createHash } from 'node:crypto'
-import { readFile, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -94,38 +93,52 @@ export async function loadToolCreatorPort(
  * Adapt a loaded sdk module to {@link ToolCreatorPort}.
  *
  * The creator is built per call, because `propose` carries the workspace its
- * smoke test runs in and one port may serve several runs. `install` — a
- * host-only path the service never takes — hashes `dist/index.js` itself and
- * passes it as `expectSha256`, so a proposal edited after its smoke test is
- * refused instead of installed.
+ * smoke test runs in and one port may serve several runs. In-chat approval
+ * uses installProposal, with the original proposal kept inside the port.
  */
 export function createZ2qPort(module: unknown, options: Z2qPortOptions): ToolCreatorPort {
-  const createToolCreator = readExport<Z2qCreateToolCreator>(module, 'createToolCreator')
+  readExport(module, 'createToolCreator')
   const workspace = resolve(options.workspace)
   const toolsDir =
     options.toolsDir === undefined ? join(workspace, '.z2q', 'tools') : resolve(options.toolsDir)
+  const proposals = new WeakMap<ToolProposalSummary, { creator: Z2qCreator; proposal: Z2qProposal }>()
 
   return {
     async propose(request, call): Promise<ToolProposalSummary> {
       if (options.generate === undefined) throw modelUnavailable()
-      const creator = createToolCreator({
+      const createAgentToolCreator = readExport<Z2qCreateToolCreator>(module, 'createAgentToolCreator')
+      const creator = createAgentToolCreator({
         workspace: resolve(call.workspace),
         generate: options.generate,
         toolsDir,
       })
       const proposal = await creator.propose(toRequest(request))
-      return toSummary(proposal)
+      const summary = toSummary(proposal)
+      proposals.set(summary, { creator, proposal })
+      return summary
+    },
+
+    async installProposal(summary, call) {
+      const pending = proposals.get(summary)
+      if (pending === undefined) {
+        throw new ToolCreatorError('install_failed', 'the approved proposal did not originate from this creator')
+      }
+      const installed = await pending.creator.install(pending.proposal, call)
+      proposals.delete(summary)
+      return { path: installed.path, name: installed.name, version: installed.version }
     },
 
     async install(proposalDir, call): Promise<{ path: string; name: string; version: string }> {
       const dir = resolve(proposalDir)
-      const sha256 = await hashBundle(join(dir, 'dist', 'index.js'))
+      if (typeof call.expectSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(call.expectSha256)) {
+        throw new ToolCreatorError('install_failed', 'install requires the originally approved bundle hash')
+      }
       const installTool = readExport<Z2qInstallTool>(module, 'installTool')
       const installed = await installTool({
         toolsDir,
         dir,
         ...(call.approvedBy === undefined ? {} : { approvedBy: call.approvedBy }),
-        expectSha256: sha256,
+        expectSha256: call.expectSha256,
       })
       return { path: installed.path, name: installed.name, version: installed.version }
     },
@@ -144,7 +157,7 @@ interface Z2qProposal {
   sha256: string
   attempts: number
   manifest: { name: string; version: string }
-  smoke: { ok: boolean; runs: { ok: boolean; denied: number; code?: string }[] }
+  smoke: { ok: boolean; runs: { ok: boolean; denied: number; code?: string }[]; skipped?: 'capabilities' }
   summary: { lines: string[]; risk: ToolProposalRisk }
   history: { attempt: number; issues: string[] }[]
 }
@@ -155,6 +168,10 @@ interface Z2qCreator {
     purpose: string
     examples?: { input: unknown }[]
   }): Promise<Z2qProposal>
+  install(
+    proposal: Z2qProposal,
+    options: { approvedBy?: string },
+  ): Promise<{ path: string; name: string; version: string }>
 }
 
 type Z2qCreateToolCreator = (options: {
@@ -213,7 +230,11 @@ function toSummary(proposal: Z2qProposal): ToolProposalSummary {
     projectDir: proposal.projectDir,
     attempts: proposal.attempts,
     history: proposal.history.map((entry) => [...entry.issues]),
-    smoke: { ok: proposal.smoke.ok, runs: proposal.smoke.runs.map(toRun) },
+    smoke: {
+      ok: proposal.smoke.ok,
+      runs: proposal.smoke.runs.map(toRun),
+      ...(proposal.smoke.skipped === undefined ? {} : { skipped: proposal.smoke.skipped }),
+    },
     capabilities: { lines: [...proposal.summary.lines], risk: proposal.summary.risk },
     next: toolInstallNext(proposal.projectDir),
   }
@@ -221,18 +242,6 @@ function toSummary(proposal: Z2qProposal): ToolProposalSummary {
 
 function toRun(run: { ok: boolean; denied: number; code?: string }): ToolProposalRun {
   return { ok: run.ok, denied: run.denied, ...(run.code === undefined ? {} : { code: run.code }) }
-}
-
-async function hashBundle(file: string): Promise<string> {
-  let bytes: Buffer
-  try {
-    bytes = await readFile(file)
-  } catch (error) {
-    throw new ToolCreatorError('install_failed', `cannot read "${file}": ${messageOf(error)}`, {
-      cause: error,
-    })
-  }
-  return createHash('sha256').update(bytes).digest('hex')
 }
 
 /**

@@ -551,8 +551,10 @@ export interface SubagentToolOptions {
    * `partial`/`time_limit`. A model-facing `timeMinutes` may lower it for one
    * call, never raise it. Like `timeoutMs` it covers the child graph run, not
    * `beginRun`, child tool re-listing, journal setup or `dispose`.
+   * Pass `null` to disable the soft budget and its derived timeout. This
+   * also ignores model-supplied `timeMinutes`.
    */
-  readonly timeBudgetMs?: number
+  readonly timeBudgetMs?: number | null
   /**
    * Hard outer guard of one child graph run, in milliseconds.
    *

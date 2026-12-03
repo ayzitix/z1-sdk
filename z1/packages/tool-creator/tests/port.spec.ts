@@ -106,7 +106,8 @@ describe('createZ2qPort', () => {
   /** A hand-written stand-in: only the exports the port reads. */
   function sdkModule(recorded: Recorded[], installs: Record<string, unknown>[] = []): unknown {
     return {
-      createToolCreator: (creator: Recorded['creator']) => ({
+      createToolCreator() {},
+      createAgentToolCreator: (creator: Recorded['creator']) => ({
         async propose(request: Recorded['request']) {
           recorded.push({ creator, request })
           return {
@@ -124,6 +125,10 @@ describe('createZ2qPort', () => {
               ],
             },
           }
+        },
+        async install(proposal: unknown, options: Record<string, unknown>) {
+          installs.push({ proposal, options })
+          return { path: '/tools/tool.find-todos/0.2.0', name: 'tool.find-todos', version: '0.2.0' }
         },
       }),
       async installTool(options: Record<string, unknown>) {
@@ -192,19 +197,33 @@ describe('createZ2qPort', () => {
     expect(recorded).toEqual([])
   })
 
-  test('install hashes the bundle and installs under the workspace', async () => {
+  test('installs through the originating creator with its original proposal', async () => {
+    const installs: Record<string, unknown>[] = []
+    const port = createZ2qPort(sdkModule([], installs), { workspace: scratch, generate: async () => '' })
+    const summary = await port.propose({ name: 'tool.find-todos', purpose: 'Find TODOs.' }, { workspace: scratch })
+    await expect(port.installProposal?.({ ...summary }, {})).rejects.toThrow(/did not originate/)
+    await port.installProposal?.(summary, { approvedBy: 'user' })
+    expect(installs).toEqual([{
+      proposal: expect.objectContaining({ manifest: { name: 'tool.find-todos', version: '0.2.0' } }),
+      options: { approvedBy: 'user' },
+    }])
+    await expect(port.installProposal?.(summary, {})).rejects.toThrow(/did not originate/)
+  })
+
+  test('path-based install forwards the previously approved hash under the workspace', async () => {
     const dir = await writeTree({ 'dist/index.js': 'bundle' })
     const installs: Record<string, unknown>[] = []
     const port = createZ2qPort(sdkModule([], installs), { workspace: scratch })
 
-    const installed = await port.install(dir, { approvedBy: 'oleksii' })
+    const expectSha256 = createHash('sha256').update('original bundle').digest('hex')
+    const installed = await port.install(dir, { approvedBy: 'oleksii', expectSha256 })
 
     expect(installs).toEqual([
       {
         toolsDir: join(scratch, '.z2q', 'tools'),
         dir,
         approvedBy: 'oleksii',
-        expectSha256: createHash('sha256').update('bundle').digest('hex'),
+        expectSha256,
       },
     ])
     expect(installed).toEqual({
@@ -214,14 +233,14 @@ describe('createZ2qPort', () => {
     })
   })
 
-  test('install refuses a proposal with no bundle', async () => {
+  test('path-based install requires a valid, previously approved hash', async () => {
     const installs: Record<string, unknown>[] = []
     const port = createZ2qPort(sdkModule([], installs), { workspace: scratch })
 
-    const error = await port.install(join(scratch, 'nowhere'), {}).catch((caught: unknown) => caught)
+    const error = await port.install(join(scratch, 'nowhere'), { expectSha256: '' }).catch((caught: unknown) => caught)
 
     expect((error as ToolCreatorError).code).toBe('install_failed')
-    expect((error as Error).message).toContain(join('dist', 'index.js'))
+    expect((error as Error).message).toContain('originally approved bundle hash')
     expect(installs).toEqual([])
   })
 })
