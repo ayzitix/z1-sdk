@@ -21,7 +21,7 @@ const PLAN_BULLETS = [
   '- If `task.update` is among the tools this run exposes, call it the moment a task starts, finishes or turns out impossible. One call per change; never send the list again.',
   '- If `plan.write` is among the tools this run exposes, put a real ordering in `dependsOn` instead of working out of order.',
   '- When the code contradicts the plan, fix the plan in the same step and say what changed.',
-  '- Never restate the plan in prose: no numbered list in your reply, no "next I will". The plan is where the steps live.',
+  '- Keep the full sequence of steps in the plan. A brief opening progress update can name the first concrete action.',
 ]
 
 /** The trigger both sections must quote: one rule, stated twice, word for word. */

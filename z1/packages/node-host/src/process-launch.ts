@@ -1,6 +1,7 @@
 import { win32 } from 'node:path'
 
-const managedLaunch = 'Use browser.use with action "open" to open a URL, or background.start with the server or watcher command and its arguments.'
+const browserOpen = 'Use browser.use with action "open" for public websites, local previews, and visible browser windows.'
+const managedLaunch = `${browserOpen} Use background.start for a server or watcher, passing its command and arguments.`
 const foregroundServer = 'Run this server with background.start and check its logs with background.output.'
 
 function executable(command: string): string {
@@ -15,7 +16,7 @@ export function windowsLaunchIssue(
   if (['wt', 'windowsterminal', 'conhost', 'openconsole'].includes(program)) return managedLaunch
   if (['chrome', 'msedge', 'firefox', 'chromium', 'brave', 'opera'].includes(program) &&
       args.some((arg) => /^https?:\/\//i.test(arg)) && !args.some((arg) => /^--?headless(?:=|$)/i.test(arg))) {
-    return 'Use browser.use with action "open" to open a URL in Z1’s isolated browser.'
+    return browserOpen
   }
 
   if (program === 'cmd') {
