@@ -561,7 +561,7 @@ Every row below is read by the runtime, with the value the code falls back to.
 | `XDG_DATA_HOME` | `~/.local/share` | base of the per-project session fallback |
 | `HOME` | the OS home | the home skills and sessions expand `~` from |
 
-`Z1_SEARX_URL`, `Z1_SEARX_STATE`, `Z1_WEB_TIMEOUT_MS`, `Z1_WEB_AUTOSTART`,
+`Z1_WEB_TIMEOUT_MS`,
 `Z1_GITHUB_TOKEN` and `Z1_STACK_KEY` are not read by this tree: the host forwards
 them unchanged to module workers, and the module decides what they mean. Provider
 keys are not `Z1_*` either — each provider names its own (`RIVER_API_KEY`,

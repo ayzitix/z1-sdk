@@ -99,10 +99,7 @@ const SOURCE: Record<string, string> = {
   LANG: 'en_US.UTF-8',
   LC_ALL: 'en_US.UTF-8',
   LC_MESSAGES: 'C',
-  Z1_SEARX_URL: 'http://127.0.0.1:8888',
-  Z1_SEARX_STATE: 'starting:1700000000000',
   Z1_WEB_TIMEOUT_MS: '5000',
-  Z1_WEB_AUTOSTART: 'off',
   Z1_GITHUB_TOKEN: 'gh-token',
   Z1_STACK_KEY: 'stack-key',
   HTTP_PROXY: 'http://proxy:3128',
@@ -127,10 +124,7 @@ describe('workerEnvironment', () => {
       'LANG',
       'LC_ALL',
       'LC_MESSAGES',
-      'Z1_SEARX_URL',
-      'Z1_SEARX_STATE',
       'Z1_WEB_TIMEOUT_MS',
-      'Z1_WEB_AUTOSTART',
       'Z1_GITHUB_TOKEN',
       'Z1_STACK_KEY',
       'HTTP_PROXY',
@@ -163,10 +157,7 @@ describe('workerEnvironment', () => {
         'LANG',
         'LC_ALL',
         'LC_MESSAGES',
-        'Z1_SEARX_URL',
-        'Z1_SEARX_STATE',
         'Z1_WEB_TIMEOUT_MS',
-        'Z1_WEB_AUTOSTART',
         'Z1_GITHUB_TOKEN',
         'Z1_STACK_KEY',
         'HTTP_PROXY',
@@ -180,7 +171,7 @@ describe('workerEnvironment', () => {
   })
 
   test('skips undefined values and always yields PATH', () => {
-    expect(workerEnvironment({ Z1_SEARX_URL: undefined })).toEqual({ PATH: '' })
+    expect(workerEnvironment({ Z1_WEB_TIMEOUT_MS: undefined })).toEqual({ PATH: '' })
     expect(workerEnvironment({ PATH: '/bin' })).toEqual({ PATH: '/bin' })
   })
 })
@@ -191,8 +182,7 @@ describe('a module worker inherits one environment', () => {
     const seen = await readWorkerEnv(await runtime.start())
     expect(seen['PATH']).toBe(SOURCE['PATH'])
     expect(seen['LC_ALL']).toBe('en_US.UTF-8')
-    expect(seen['Z1_SEARX_URL']).toBe('http://127.0.0.1:8888')
-    expect(seen['Z1_SEARX_STATE']).toBe('starting:1700000000000')
+    expect(seen['Z1_WEB_TIMEOUT_MS']).toBe('5000')
     expect(seen['Z1_GITHUB_TOKEN']).toBe('gh-token')
     // The host process itself may hold these; the child must not.
     expect(seen['RIVER_API_KEY']).toBeNull()
@@ -203,16 +193,16 @@ describe('a module worker inherits one environment', () => {
   test('no env option keeps the PATH-only child (backward compatible)', async () => {
     // Prove the host has the variable while the child does not: without `env`
     // the worker must not inherit the host environment.
-    const previous = process.env['Z1_SEARX_URL']
-    process.env['Z1_SEARX_URL'] = 'http://host-only:8888'
+    const previous = process.env['Z1_WEB_TIMEOUT_MS']
+    process.env['Z1_WEB_TIMEOUT_MS'] = '7000'
     try {
       const runtime = await runtimeWithProbe()
       const seen = await readWorkerEnv(await runtime.start())
-      expect(seen['Z1_SEARX_URL']).toBeNull()
+      expect(seen['Z1_WEB_TIMEOUT_MS']).toBeNull()
       expect(typeof seen['PATH']).toBe('string')
     } finally {
-      if (previous === undefined) delete process.env['Z1_SEARX_URL']
-      else process.env['Z1_SEARX_URL'] = previous
+      if (previous === undefined) delete process.env['Z1_WEB_TIMEOUT_MS']
+      else process.env['Z1_WEB_TIMEOUT_MS'] = previous
     }
   }, 30_000)
 })

@@ -10,8 +10,7 @@
  *
  * - process basics: `PATH` (needed to spawn anything inside the module),
  *   `TZ`, `TMPDIR`/`TMP`/`TEMP`, `LANG` and every `LC_*` locale variable;
- * - z1 settings the web/agent modules read: `Z1_SEARX_URL`, `Z1_SEARX_STATE`,
- *   `Z1_WEB_TIMEOUT_MS`, `Z1_WEB_AUTOSTART`, `Z1_GITHUB_TOKEN`, `Z1_STACK_KEY`;
+ * - z1 web settings: `Z1_WEB_TIMEOUT_MS`, `Z1_GITHUB_TOKEN`, `Z1_STACK_KEY`;
  * - proxies, in both spellings, because request libraries normalise
  *   differently: `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase
  *   forms.
@@ -20,11 +19,6 @@
  * `Z1_*` — stays in the host process. A module that needs another variable
  * must have it added here explicitly (and to the docs), which is the point of
  * the allowlist: secrets are opt-in, never ambient.
- *
- * `Z1_SEARX_STATE` is a **snapshot taken at worker spawn**: the CLI installs
- * and starts SearXNG asynchronously, and a child spawned before that finishes
- * keeps the value it saw. Modules must still probe `Z1_SEARX_URL` (or the
- * backend) for live state; the variable only separates "starting" from "down".
  */
 const WORKER_ENV_KEYS: readonly string[] = [
   // process basics
@@ -35,10 +29,7 @@ const WORKER_ENV_KEYS: readonly string[] = [
   'TEMP',
   'LANG',
   // z1 web/agent settings
-  'Z1_SEARX_URL',
-  'Z1_SEARX_STATE',
   'Z1_WEB_TIMEOUT_MS',
-  'Z1_WEB_AUTOSTART',
   'Z1_GITHUB_TOKEN',
   'Z1_STACK_KEY',
   // proxies (both spellings)

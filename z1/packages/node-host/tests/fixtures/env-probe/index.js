@@ -1,6 +1,6 @@
 // Reads its own `process.env` and reports only whether each name was present,
 // so a test can prove what the host actually handed the child. No values from
-// the host are echoed back except the searx URL, which is not a secret.
+// the host are echoed back except the non-secret web request timeout.
 export const nodes = [
   {
     id: 'com.example.env.read',
@@ -15,8 +15,8 @@ export const nodes = [
         env: JSON.stringify({
           PATH: read('PATH'),
           LC_ALL: read('LC_ALL'),
-          Z1_SEARX_URL: read('Z1_SEARX_URL'),
-          Z1_SEARX_STATE: read('Z1_SEARX_STATE'),
+          Z1_WEB_TIMEOUT_MS: read('Z1_WEB_TIMEOUT_MS'),
+
           Z1_GITHUB_TOKEN: read('Z1_GITHUB_TOKEN'),
           RIVER_API_KEY: read('RIVER_API_KEY'),
           Z1_PRIVATE_SECRET: read('Z1_PRIVATE_SECRET'),

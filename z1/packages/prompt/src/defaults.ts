@@ -143,11 +143,11 @@ export const DEFAULT_SECTIONS: readonly PromptSection[] = [
     ),
     whenExposed(
       'browser.use',
-      'for responsive checks, call {"action":"resize","width":1280,"height":800} with both dimensions as whole numbers in pixels. Inspect the current page at that size with a separate screenshot call, then repeat with the next size. Reload separately only if the check calls for a fresh load. If validation fails, correct the field named in the error before retrying. If the corrected call still fails, report that size as unverified and continue the other checks.',
+      'for responsive checks, call {"action":"resize","viewport":{"width":1280,"height":800}} with both dimensions together as whole numbers in pixels. Inspect the current page at that size with a separate screenshot call, then repeat with the next size. Reload separately only if the check calls for a fresh load. If validation fails, correct the field named in the error before retrying. If the corrected call still fails, report that size as unverified and continue the other checks.',
     ),
     whenExposed(
       'browser.use',
-      'distinguish a closed browser, a startup failure before the page loaded, and a navigation failure after launch. Use status to check if a browser is running. If closed, open the intended URL and take a fresh snapshot. After a startup failure, report the tool’s diagnosis and retry only after resolving its cause. A blocked site is not a reason to repeat the request. For local previews, finish any available HTTP, syntax or data checks and say whether the page was visually verified in a browser.',
+      'distinguish a closed browser, a startup failure before the page loaded, and a navigation failure after launch. Use status to check if a browser is running and whether page.state is navigation_error. If a snapshot or status shows a browser error page, return to a working URL and take a fresh snapshot before interacting. If closed, open the intended URL and take a fresh snapshot. After a startup failure, report the tool’s diagnosis and retry only after resolving its cause. A blocked site is not a reason to repeat the request. For local previews, finish any available HTTP, syntax or data checks and say whether the page was visually verified in a browser.',
     ),
     // An attached picture is data the run can read, not a filename to reason
     // about: a model that describes a screenshot from its name invents what it

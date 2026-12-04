@@ -651,7 +651,7 @@ describe('module environment', () => {
   async execute() {
     return {
       value: JSON.stringify({
-        searxUrl: process.env['Z1_SEARX_URL'] ?? null,
+        webTimeout: process.env['Z1_WEB_TIMEOUT_MS'] ?? null,
         riverApiKey: process.env['RIVER_API_KEY'] ?? null,
       }),
       out: true,
@@ -683,7 +683,7 @@ export const services = {
     process.env['RIVER_API_KEY'] = 'river-secret'
     try {
       const runtime = await makeRuntime(modulesPath, {
-        env: { Z1_SEARX_URL: 'http://127.0.0.1:8888' },
+        env: { Z1_WEB_TIMEOUT_MS: '7000' },
       })
 
       // Host mode: the same process, so the secret is visible.
@@ -691,11 +691,11 @@ export const services = {
         'host-env: river-secret',
       )
 
-      // Worker mode: only the allowlisted searx URL crossed the process line.
+      // Worker mode: only the allowlisted web timeout crossed the process line.
       const node = await run(runtime, moduleNodeGraph('com.example.env.read'))
       expect(node.status).toBe('completed')
       const seen = JSON.parse(String(node.outputs['output'])) as Record<string, unknown>
-      expect(seen['searxUrl']).toBe('http://127.0.0.1:8888')
+      expect(seen['webTimeout']).toBe('7000')
       expect(seen['riverApiKey']).toBeNull()
     } finally {
       if (previous === undefined) delete process.env['RIVER_API_KEY']
